@@ -92,3 +92,47 @@ El script sincroniza el proyecto a `~/devmon` (los paquetes de Blood no se monta
 - Escribir `\r\n` en un literal desde una herramienta que normaliza CRLF deja solo `\n`: el request HTTP
   y los tests tienen que usar la secuencia de escape en el mismo archivo.
 - Los paquetes (`pkg/`) se montan en `.blood/pkgs`; sobre `/mnt/g` el mount no coincide con el lock -> correr en `~/devmon`.
+
+## Rust vs Blood (medido en esta máquina)
+
+Medición real, misma máquina (Windows 11; Blood en WSL2 archlinux; Rust con rustc 1.100, perfil release
+con `lto = "thin"`, `codegen-units = 1`, `strip`, `panic = "abort"`). El widget Rust se midió sobre la
+instancia que ya estaba corriendo; el agente Rust se ejecutó desde el build limpio.
+
+| Medida | Rust (original) | Blood (recreación) |
+| --- | --- | --- |
+| Build release limpio | 253.6 s (4m14s) | 5.5 s |
+| Rebuild tras tocar un archivo | 50–54 s | 0.59 s |
+| Build sin cambios | 0.75 s | — |
+| Dependencias | 431 paquetes (Cargo.lock) | ninguna (solo std de Blood 0.0.19) |
+| Código | 10 166 líneas .rs (6 246 widget/UI, 1 609 sys, 1 143 core, 439 agent) | 3 534 líneas .blood (2 887 prod + 647 tests) |
+| Tests | 36 | 64 (`blood test` 2.6 s, `blood check` 2.9 s) |
+| Binario | widget 7.92 MB + agent 0.64 MB = 8.56 MB (ZIP 3.71 MB) | 0.77 MB (CLI + agente + LLM juntos) |
+| Arranque | agent `--once`: 1 354 ms (mediana) | 0.5 ms (`version`); `json`/`show`: 260 ms (250 ms son la espera de la 2.ª muestra) |
+| JSON del snapshot | 62 KB | 2.7 KB (sin GPU, menos discos/procesos) |
+| Agente: memoria | 50.6 MB WS (35.1 MB privada), 9 hilos | 2.5 MB RSS, 1 hilo |
+| Agente: latencia | `/api/metrics` 123 ms (p95 133), `/health` 24.6 ms | `/api/metrics` 3.8 ms (p95 4.7), `/health` 3.8 ms |
+| Agente: CPU en reposo | 0.31 % de un núcleo | 0.0 % (0 ticks en 5 s) |
+| Widget: memoria | 151.6 MB WS (130.5 MB privada, pico 152.5), 13 hilos | no linkeable (pkg/ui) |
+| Widget: CPU en reposo | 1.56 % de un núcleo | — |
+
+Lectura: Blood compila ~46× más rápido en limpio y ~90× en incremental (sin árbol de dependencias y
+con std precompilado), pesa ~10× menos y su agente usa ~20× menos memoria y responde ~30× más rápido
+(lee `/proc` directo en vez de refrescar sysinfo/WMI por request). A favor de Rust: el widget egui real
+(existe y corre), colector Windows completo (NVML/WMI/AIDA/MSR), 4× más funcionalidad (medidor de
+velocidad, editor de layout, bandeja, instancia única, modal de procesos, historial).
+
+### Funcionalidad par a par
+
+| Área | Rust | Blood |
+| --- | --- | --- |
+| model / format / power / config / state / text / http | sí | sí (con tests propios) |
+| Colector local | Windows: sysinfo + WMI + NVML + AIDA + MSR (MSR, temps, energía) | Linux: `/proc` + `/sys` + `df`; sin GPU ni sensores |
+| `--once` / `--serve` / `/api/metrics` / `/health` / token | sí | sí |
+| `vps::enrich` y metadata de VPS | sí | modelo y render sí; enrich no |
+| LLM local (start/stop/status) | sí | sí |
+| HTTP cliente (widget remoto) | sí (`ureq`) | parseo y respuesta sí; falta conectar con DNS |
+| Medidor de velocidad (`speed.rs`, puertos) | sí | no |
+| UI: tarjeta, modos, tema, editor de layout, modal de procesos | sí (egui) | tarjeta en texto; ventana `pkg/ui` mínima que pasa `check` pero no se pudo linkear |
+| Bandeja, instancia única, icono, arrastre de ventana | sí | no |
+| Historial / gráfico de líneas | sí | historial en memoria sí; dibujo no |
