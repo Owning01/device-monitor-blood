@@ -1,0 +1,191 @@
+namespace devmon
+
+// Device Monitor in Blood: the same widget as the Rust build, driven from the
+// terminal. `devmon show` draws the card, `devmon serve` is the agent other
+// machines poll, `devmon llm on|off` flips the local model.
+
+const VERSION: str = "0.1.0"
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+priv fn out(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn flag_value(args: Vec<str>, name: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == name && i + 1 < args.len() {
+            return .Some(args[i + 1].clone())
+        }
+    }
+    .None
+}
+
+priv fn has_flag(args: Vec<str>, name: str) -> bool {
+    for a in args {
+        if a == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn take_snapshot(mut c: devmon.collect.Collector) -> devmon.model.Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = c.sample(now_ms())
+    std.sys.Clock.sleep(std.time.nanos(250_000_000))
+    c.sample(now_ms())
+}
+
+priv fn help_text() -> str {
+    "Device Monitor (Blood)\n\n  devmon show [--expanded] [--lang es|en] [--units c|f]\n  devmon json\n  devmon serve [--port 7779] [--token T] [--once]\n  devmon llm [status|on|off]\n  devmon config\n  devmon version\n"
+}
+
+priv fn cmd_show(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let cfg = devmon.config.Config.load()
+    let lang: devmon.text.Language = match flag_value(args, "--lang") {
+        .Some(v) if v == "en" || v == "english" => .English
+        .Some(_) => .Spanish
+        .None => cfg.language
+    }
+    let units: devmon.format.Units = match flag_value(args, "--units") {
+        .Some(v) if v == "f" || v == "fahrenheit" => .Fahrenheit
+        .Some(_) => .Celsius
+        .None => cfg.units
+    }
+    let expanded = has_flag(args, "--expanded") || has_flag(args, "-e")
+    let c = devmon.collect.Collector.new()
+    let snap = take_snapshot(mut c)
+    let sub = devmon.render.subtitle(snap, lang)
+    let text = devmon.render.show(snap, sub, lang, units, cfg.layout, expanded)
+    out(text)
+    out("\n")
+    0
+}
+
+priv fn cmd_json() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let c = devmon.collect.Collector.new()
+    let snap = take_snapshot(mut c)
+    let json = std.json.encode(snap)
+    let pretty = std.json.format_pretty(json.clone()) ?? json
+    out(pretty)
+    out("\n")
+    0
+}
+
+priv fn cmd_config() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let cfg = devmon.config.Config.load()
+    let path = devmon.config.Config.path()
+    out("$path\n")
+    let json = std.json.encode(cfg)
+    let pretty = std.json.format_pretty(json.clone()) ?? json
+    out(pretty)
+    out("\n")
+    0
+}
+
+priv fn cmd_llm(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    let sub = if args.len() > 1 { args[1].clone() } else { "status" }
+    match sub {
+        "on" | "start" => {
+            if devmon.llm.start() {
+                out("encendiendo LLM local: puerto 8080\n")
+                0
+            } else {
+                out("no se pudo lanzar el lanzador\n")
+                1
+            }
+        }
+        "off" | "stop" => {
+            if devmon.llm.stop() {
+                out("LLM local apagado\n")
+                0
+            } else {
+                out("no habia un LLM local corriendo\n")
+                1
+            }
+        }
+        _ => {
+            if devmon.llm.running() {
+                out("LLM local encendido (puerto 8080)\n")
+            } else {
+                out("LLM local apagado\n")
+            }
+            0
+        }
+    }
+}
+
+priv fn serve_loop(port: u16, token: str, max_requests: u64) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let listener = try { std.os.tcp_listen(0, port, 128)? } catch { std.os.Errno { .. } => return 1 }
+    defer std.os.close_quiet(move listener)
+    let c = devmon.collect.Collector.new()
+    let _ = c.sample(now_ms())
+    let served: u64 = 0
+    while max_requests == 0 || served < max_requests {
+        let client = try { std.os.accept(listener)? } catch { std.os.Errno { .. } => break }
+        let rx = std.bytes.Bytes.with_capacity(4096)
+        let _ = try { rx.read_from_fd(client, 4096)? } catch { std.os.Errno { .. } => 0u64 }
+        let raw = rx.to_str() ?? ""
+        let snap = c.sample(now_ms())
+        let json = std.json.encode(snap)
+        let answer = devmon.agent.handle(raw, token, json)
+        let _ = try { std.os.write_all(client, std.bytes.of_str(answer))? } catch { std.os.Errno { .. } => () }
+        std.os.close_quiet(move client)
+        if served == 0 {
+            let line = "devmon agent escuchando en :$port\n"
+            out(line)
+        }
+        served += 1
+    }
+    0
+}
+
+priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let port: u16 = match flag_value(args, "--port") {
+        .Some(v) => std.u64.to_u16(std.num.parse_u64(v) ?? 7779u64)
+        .None => 7779
+    }
+    let token = flag_value(args, "--token") ?? ""
+    let max_requests: u64 = if has_flag(args, "--once") {
+        1
+    } else {
+        match flag_value(args, "--max") {
+            .Some(v) => std.num.parse_u64(v) ?? 0u64
+            .None => 0
+        }
+    }
+    serve_loop(port, token, max_requests)
+}
+
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    let args = std.os.args()
+    let cmd = if args.len() > 0 { args[0].clone() } else { "show" }
+    match cmd {
+        "show" => cmd_show(args)
+        "json" => cmd_json()
+        "serve" | "agent" => cmd_serve(args)
+        "llm" => cmd_llm(args)
+        "config" => cmd_config()
+        "help" | "--help" | "-h" => {
+            out(help_text())
+            0
+        }
+        "version" | "--version" => {
+            out("devmon $VERSION\n")
+            0
+        }
+        _ => {
+            out("comando desconocido: $cmd\n")
+            out(help_text())
+            2
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        run()
+    }
+}

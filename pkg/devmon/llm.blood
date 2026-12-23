@@ -1,0 +1,57 @@
+namespace devmon.llm
+
+// Control del servidor local de Inkling (llama-server).
+//
+// El estado se lee aceptando una conexion al puerto, asi que da igual quien
+// lo haya encendido (el widget, un .bat o una consola). Apagarlo mata el
+// proceso llama-server, que es el unico que ocupa la GPU.
+
+/// Puerto del server local; coincide con el proveedor de OpenCode.
+pub const PORT: u16 = 8080
+/// Lanzador optimizado del modelo.
+pub const SCRIPT: str = "G:\\Dev\\llama-b12870\\start-inkling.ps1"
+
+/// Encendido si alguien acepta conexiones en el puerto.
+pub fn running() -> bool needs { std.os.Libc } {
+    let fd = try { std.os.tcp_connect(0x7f00_0001, PORT, .None)? } catch { std.os.Errno { .. } => return false }
+    std.os.close_quiet(move fd)
+    true
+}
+
+/// Arranca el server sin ventana de consola. Tarda unos 15 s en cargar el
+/// modelo, asi que el puerto no abre de inmediato.
+pub fn start() -> bool needs { std.sys.Process, std.os.Libc } {
+    if running() {
+        return true
+    }
+    let inner = "Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','$SCRIPT','-Port','8080'"
+    let cmd = std.sys.command("powershell.exe")
+    std.sys.arg(mut cmd, "-NoProfile")
+    std.sys.arg(mut cmd, "-ExecutionPolicy")
+    std.sys.arg(mut cmd, "Bypass")
+    std.sys.arg(mut cmd, "-Command")
+    std.sys.arg(mut cmd, inner)
+    let _ = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } => return false, std.sys.Nonzero { .. } => return false }
+    true
+}
+
+/// Apaga el server. taskkill /T se lleva tambien el llama-server hijo del
+/// PowerShell que lo lanzo, aunque lo haya arrancado otro proceso.
+pub fn stop() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("taskkill.exe")
+    std.sys.arg(mut cmd, "/F")
+    std.sys.arg(mut cmd, "/T")
+    std.sys.arg(mut cmd, "/IM")
+    std.sys.arg(mut cmd, "llama-server.exe")
+    let _ = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } => return false, std.sys.Nonzero { .. } => return false }
+    true
+}
+
+/// What the tray menu says right now.
+pub fn menu_label(lang: devmon.text.Language, on: bool) -> str {
+    if on {
+        devmon.text.t(lang, "Stop local LLM")
+    } else {
+        devmon.text.t(lang, "Start local LLM")
+    }
+}

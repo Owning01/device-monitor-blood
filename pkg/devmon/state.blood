@@ -1,0 +1,169 @@
+namespace devmon.state
+
+pub const HISTORY_CAP: u64 = 10_800
+
+/// One point of the chart: what the card plots every poll.
+@derive(Copy, std.Show)
+pub struct Sample {
+    /// Milliseconds on the monotonic clock when the sample arrived.
+    pub at: u64 = 0
+    pub cpu: Option<f32> = .None
+    pub gpu: Option<f32> = .None
+    pub mem: Option<f32> = .None
+}
+
+/// Everything the widget knows about one device.
+pub struct DeviceState {
+    pub source: devmon.config.Source
+    pub snapshot: Option<devmon.model.Snapshot> = .None
+    pub history: Vec<Sample> = []
+    pub error: Option<str> = .None
+    pub last_ok: Option<u64> = .None
+    pub online: bool = false
+    pub details_open: bool = false
+    /// Consecutive failed polls, used to avoid flickering on one timeout.
+    pub failures: u32 = 0
+}
+
+pub fn DeviceState.new(source: devmon.config.Source) -> DeviceState {
+    DeviceState { source: source.clone() }
+}
+
+pub fn DeviceState.push(mut d: DeviceState, move snapshot: devmon.model.Snapshot, now_ms: u64) {
+    let mem: Option<f32> = if snapshot.memory.total > 0 {
+        .Some(snapshot.mem_percent())
+    } else {
+        .None
+    }
+    let sample = Sample {
+        at: now_ms
+        cpu: snapshot.cpu.usage
+        gpu: snapshot.gpu_percent()
+        mem
+    }
+    d.history.push(sample)
+    if d.history.len() > HISTORY_CAP {
+        d.history.drop_front(d.history.len() - HISTORY_CAP)
+    }
+    d.snapshot = .Some(snapshot)
+    d.online = true
+    d.failures = 0
+    d.error = .None
+    d.last_ok = .Some(now_ms)
+}
+
+pub fn DeviceState.mark_failed(mut d: DeviceState, message: str) {
+    if d.failures < 0xFFFF_FFFF {
+        d.failures += 1
+    }
+    d.error = .Some(message.clone())
+    // A single timeout on a slow VPS should not blank the card.
+    if d.failures >= 2 {
+        d.online = false
+    }
+}
+
+/// True when the last good sample is older than a few poll periods.
+pub fn DeviceState.is_stale(d: DeviceState, poll_secs: u64, now_ms: u64) -> bool {
+    match d.last_ok {
+        .Some(t) => {
+            let limit = std.num.max(poll_secs * 3, 8) * 1000
+            now_ms > t + limit
+        }
+        .None => true
+    }
+}
+
+pub fn DeviceState.display_name(d: DeviceState) -> str {
+    if d.source.name.trim().is_empty() {
+        d.source.id.clone()
+    } else {
+        d.source.name.clone()
+    }
+}
+
+pub fn ago_text(lang: devmon.text.Language, secs: u64) -> str {
+    if secs < 60 {
+        devmon.text.ago_seconds(lang, secs)
+    } else if secs < 3600 {
+        devmon.text.ago_minutes(lang, secs / 60)
+    } else if secs < 86_400 {
+        devmon.text.ago_hours(lang, secs / 3600)
+    } else {
+        devmon.text.ago_days(lang, secs / 86_400)
+    }
+}
+
+pub fn DeviceState.subtitle(d: DeviceState, poll_secs: u64, now_ms: u64, lang: devmon.text.Language) -> str {
+    if !d.online {
+        let ago = match d.last_ok {
+            .Some(t) => {
+                let secs = if now_ms > t { (now_ms - t) / 1000 } else { 0 }
+                devmon.text.last_seen(lang, ago_text(lang, secs))
+            }
+            .None => devmon.text.t(lang, "never connected"),
+        }
+        return match d.error {
+            .Some(e) if d.last_ok.is_none() => devmon.text.offline_reason(lang, e),
+            _ => devmon.text.offline_reason(lang, ago),
+        }
+    }
+    if d.is_stale(poll_secs, now_ms) {
+        return devmon.text.t(lang, "waiting for the next sample…")
+    }
+    match d.snapshot {
+        .Some(s) => {
+            let parts = []
+            let os = s.os_line()
+            if !os.is_empty() {
+                parts.push(os)
+            }
+            if s.uptime > 0 {
+                let up = devmon.text.t(lang, "up")
+                let dur = devmon.format.uptime(s.uptime)
+                parts.push("$up $dur")
+            }
+            if !s.app_version.is_empty() {
+                let ver = s.app_version.clone()
+                parts.push("v$ver")
+            }
+            std.text.join(parts, " · ")
+        }
+        .None => d.source.address(),
+    }
+}
+
+priv fn collapse_spaces(s: str) -> str {
+    std.text.join(std.text.split_whitespace(s), " ")
+}
+
+pub fn short_cpu(name: str) -> str {
+    let s = name.clone()
+    for needle in ["(R)", "(TM)", "CPU", "Processor", "12th Gen", "13th Gen", "14th Gen"] {
+        s = s.replace(needle, " ")
+    }
+    let cut = try { s.find("@")? } catch { std.NotFound { .. } => s.len() }
+    let head = s[..cut]
+    let out = collapse_spaces(head)
+    if out.is_empty() {
+        "—"
+    } else {
+        out
+    }
+}
+
+pub fn short_gpu(name: str) -> str {
+    let trimmed = name.trim()
+    let s = if trimmed.starts_with("NVIDIA ") {
+        trimmed["NVIDIA ".len()..].clone()
+    } else {
+        trimmed.clone()
+    }
+    let s = s.replace("Workstation Edition", "").replace("Graphics", "")
+    let out = collapse_spaces(s)
+    if out.is_empty() {
+        "—"
+    } else {
+        out
+    }
+}

@@ -1,0 +1,37 @@
+namespace devmon.agent
+
+test "the_health_route_answers_without_a_token" {
+    let answer = handle("GET /health HTTP/1.1\r\nHost: x\r\n\r\n", "s3cret", "{}")
+    assert answer.starts_with("HTTP/1.1 200 OK\r\n")
+    assert answer.ends_with("{\"ok\":true}")
+}
+
+test "metrics_needs_the_bearer_token_when_one_is_set" {
+    let req = "GET /api/metrics HTTP/1.1\r\nHost: x\r\n\r\n"
+    let denied = handle(req, "s3cret", "{\"a\":1}")
+    assert denied.starts_with("HTTP/1.1 401 Unauthorized\r\n")
+    assert denied.ends_with("bad token")
+    let good = "GET /api/metrics HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret\r\n\r\n"
+    let ok = handle(good, "s3cret", "{\"a\":1}")
+    assert ok.starts_with("HTTP/1.1 200 OK\r\n")
+    assert ok.ends_with("{\"a\":1}")
+    assert ok.contains("Content-Length: 7\r\n")
+}
+
+test "an_open_agent_answers_without_a_token" {
+    let req = "GET /api/metrics HTTP/1.1\r\nHost: x\r\n\r\n"
+    let ok = handle(req, "", "{}")
+    assert ok.starts_with("HTTP/1.1 200 OK\r\n")
+}
+
+test "unknown_routes_are_404" {
+    let answer = handle("GET /nope HTTP/1.1\r\n\r\n", "", "{}")
+    assert answer.starts_with("HTTP/1.1 404 Not Found\r\n")
+    assert request_path("GET /api/metrics HTTP/1.1\r\n") == "/api/metrics"
+}
+
+test "the_llm_menu_label_follows_the_language" {
+    assert devmon.llm.menu_label(.Spanish, false) == "Encender LLM local"
+    assert devmon.llm.menu_label(.Spanish, true) == "Apagar LLM local"
+    assert devmon.llm.menu_label(.English, true) == "Stop local LLM"
+}

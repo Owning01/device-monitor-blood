@@ -1,0 +1,330 @@
+namespace devmon.render
+
+// The same card the window draws, rendered as text for the terminal and for
+// tests: header, three gauges, the stat rows and the expanded details.
+
+pub fn bar(percent: f32, width: u64) -> str {
+    let p = std.num.clamp(percent, 0.0, 100.0)
+    let filled = ((p.to_f64() / 100.0) * width.to_f64()).round().to_u64()
+    let out = ""
+    for _ in 0..filled {
+        out.push("█")
+    }
+    for _ in filled..width {
+        out.push("░")
+    }
+    out
+}
+
+priv fn line(parts: Vec<str>) -> str {
+    std.text.join(parts, " ")
+}
+
+pub fn gauge_line(label: str, percent: f32, extras: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    parts.push(label.clone())
+    parts.push(bar(percent, 20))
+    parts.push(devmon.format.pct(percent))
+    for e in extras {
+        parts.push(e.clone())
+    }
+    line(parts)
+}
+
+pub fn gauge_lines(s: devmon.model.Snapshot, lang: devmon.text.Language, units: devmon.format.Units, layout: devmon.config.Layout) -> Vec<str> {
+    let out: Vec<str> = []
+    if layout.shows("gauges.cpu") {
+        let label = layout.label("gauges.cpu", devmon.text.t(lang, "CPU"))
+        let extras: Vec<str> = []
+        if s.cpu.temp is .Some(t) {
+            extras.push(devmon.format.temp(t, units))
+        }
+        if s.cpu.clock_mhz is .Some(c) {
+            extras.push(devmon.format.mhz(c))
+        }
+        out.push(gauge_line(label, s.cpu.usage ?? 0.0, extras))
+    }
+    if layout.shows("gauges.gpu") {
+        let label = layout.label("gauges.gpu", devmon.text.t(lang, "GPU"))
+        match s.primary_gpu() {
+            .Some(g) => {
+                let extras: Vec<str> = []
+                if g.temp is .Some(t) {
+                    extras.push(devmon.format.temp(t, units))
+                }
+                if g.power is .Some(w) {
+                    extras.push(devmon.format.watts(w))
+                }
+                out.push(gauge_line(label, g.usage ?? 0.0, extras))
+            }
+            .None => out.push(gauge_line(label, 0.0, [devmon.text.t(lang, "no GPU")]))
+        }
+    }
+    if layout.shows("gauges.mem") {
+        let label = layout.label("gauges.mem", devmon.text.t(lang, "Memory"))
+        let pct = s.mem_percent()
+        out.push(gauge_line(label, pct, [devmon.format.pair_bytes(s.memory.used, s.memory.total)]))
+    }
+    out
+}
+
+/// A detail row: caption and value.
+@derive(std.Show, Eq)
+pub struct Row {
+    pub key: str
+    pub value: str
+}
+
+priv fn row(key: str, value: str) -> Row {
+    Row { key: key.clone(), value: value.clone() }
+}
+
+pub fn stat_rows(s: devmon.model.Snapshot, lang: devmon.text.Language, units: devmon.format.Units, layout: devmon.config.Layout) -> Vec<Row> {
+    let out: Vec<Row> = []
+    // CPU
+    if layout.shows("stat.cpu") {
+        let key = devmon.text.t(lang, "Model")
+        out.push(row(key, devmon.state.short_cpu(s.cpu.name)))
+    }
+    if s.cpu.threads > 0 {
+        let th = s.cpu.threads
+        out.push(row(devmon.text.t(lang, "Threads"), "$th"))
+    }
+    match s.cpu.temp {
+        .Some(t) => out.push(row(devmon.text.t(lang, "Temperature"), devmon.format.temp(t, units)))
+        .None => {}
+    }
+    match s.power.total {
+        .Some(w) => {
+            let text = if s.power.measured {
+                devmon.format.watts(w)
+            } else {
+                let base = devmon.format.watts(w)
+                "$base (est.)"
+            }
+            out.push(row(devmon.text.t(lang, "Power"), text))
+            if s.power.cpu is .Some(c) && s.power.gpu is .Some(g) && s.power.other is .Some(o) {
+                let c1 = devmon.format.watts(c)
+                let c2 = devmon.format.watts(g)
+                let c3 = devmon.format.watts(o)
+                let board = devmon.text.t(lang, "board")
+                out.push(row(devmon.text.t(lang, "Breakdown"), "$c1 CPU · $c2 GPU · $c3 $board"))
+            }
+        }
+        .None => {}
+    }
+    // GPU
+    match s.primary_gpu() {
+        .Some(g) => {
+            out.push(row(devmon.text.t(lang, "GPU"), devmon.state.short_gpu(g.name)))
+            match g.usage {
+                .Some(u) => out.push(row(devmon.text.t(lang, "Load"), devmon.format.pct(u)))
+                .None => {}
+            }
+            match g.temp {
+                .Some(t) => out.push(row(devmon.text.t(lang, "Temperature"), devmon.format.temp(t, units)))
+                .None => {}
+            }
+            match g.temp_core {
+                .Some(t) => out.push(row(devmon.text.t(lang, "Die"), devmon.format.temp(t, units)))
+                .None => {}
+            }
+            match g.temp_hotspot {
+                .Some(t) => out.push(row(devmon.text.t(lang, "Hot spot"), devmon.format.temp(t, units)))
+                .None => {}
+            }
+            match g.temp_mem {
+                .Some(t) => out.push(row("VRAM temp", devmon.format.temp(t, units)))
+                .None => {}
+            }
+            match (g.mem_used, g.mem_total) {
+                (.Some(used), .Some(total)) => out.push(row(devmon.text.t(lang, "VRAM"), devmon.format.pair_bytes(used, total)))
+                _ => {}
+            }
+            match g.power {
+                .Some(w) => out.push(row(devmon.text.t(lang, "Power"), devmon.format.watts(w)))
+                .None => {}
+            }
+            match g.fan {
+                .Some(f) => {
+                    let r = f.to_f64().round().to_i64()
+                    out.push(row(devmon.text.t(lang, "Fan"), "$r RPM"))
+                }
+                .None => {}
+            }
+            match g.clock_mhz {
+                .Some(c) => out.push(row(devmon.text.t(lang, "Core clock"), devmon.format.mhz(c)))
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    // Network
+    if layout.shows("stat.net") {
+        out.push(row(devmon.text.t(lang, "Download"), devmon.format.rate(s.net.rx)))
+        out.push(row(devmon.text.t(lang, "Upload"), devmon.format.rate(s.net.tx)))
+    }
+    // Disk I/O
+    if layout.shows("stat.diskio") {
+        out.push(row(devmon.text.t(lang, "Read"), devmon.format.rate(s.disk_io.read)))
+        out.push(row(devmon.text.t(lang, "Write"), devmon.format.rate(s.disk_io.write)))
+    }
+    // Fans
+    for f in s.fans {
+        let r = f.to_f64().round().to_i64()
+        out.push(row(devmon.text.t(lang, "Fan"), "$r RPM"))
+    }
+    // Drives
+    for d in s.disks {
+        out.push(row(d.name.clone(), devmon.format.pair_bytes(d.used, d.total)))
+    }
+    // VPS extras
+    match s.vps {
+        .Some(v) => {
+            match v.battery {
+                .Some(b) => out.push(row(devmon.text.t(lang, "Battery"), "$b%")),
+                .None => {}
+            }
+            match v.charging {
+                .Some(true) => out.push(row(devmon.text.t(lang, "Charging"), devmon.text.t(lang, "charging"))),
+                .Some(false) => {
+                    if v.battery is .Some(b) && b >= 100 {
+                        out.push(row(devmon.text.t(lang, "Charging"), devmon.text.t(lang, "full, charger off")))
+                    } else {
+                        out.push(row(devmon.text.t(lang, "Charging"), devmon.text.t(lang, "charger off")))
+                    }
+                }
+                .None => {}
+            }
+            if v.disk_total > 0 {
+                out.push(row(devmon.text.t(lang, "Free disk"), devmon.format.bytes(v.disk_free)))
+            }
+            if v.open_ports.len() > 0 {
+                let ports: Vec<str> = []
+                for p in v.open_ports {
+                    ports.push("$p")
+                }
+                out.push(row(devmon.text.t(lang, "Open ports"), std.text.join(ports, ", ")))
+            }
+            let services = ""
+            if v.adbd {
+                services.push("adbd ")
+            }
+            if v.sshd {
+                services.push("sshd ")
+            }
+            if !services.trim().is_empty() {
+                out.push(row(devmon.text.t(lang, "Services"), services.trim().clone()))
+            }
+            if !v.debian.is_empty() {
+                out.push(row(devmon.text.t(lang, "Debian"), v.debian.clone()))
+            }
+            match v.boot_failures {
+                .Some(n) if n > 0 => out.push(row("Boot failures", "$n")),
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+pub fn process_lines(s: devmon.model.Snapshot, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = std.num.min(limit, s.processes.len())
+    for i in 0..n {
+        let p = s.processes[i]
+        let cpu = devmon.format.pct(p.cpu)
+        let mem = devmon.format.bytes(p.mem)
+        out.push("${p.name}  $cpu  $mem")
+    }
+    out
+}
+
+/// The whole card as text. `expanded` adds the details list under the gauges.
+pub fn show(
+    s: devmon.model.Snapshot,
+    subtitle: str,
+    lang: devmon.text.Language,
+    units: devmon.format.Units,
+    layout: devmon.config.Layout,
+    expanded: bool,
+) -> str {
+    let out: Vec<str> = []
+    out.push("Device Monitor")
+    let host = if s.hostname.is_empty() { "—" } else { s.hostname.clone() }
+    out.push(host)
+    if !subtitle.is_empty() {
+        out.push(subtitle.clone())
+    }
+    out.push("")
+    for g in gauge_lines(s, lang, units, layout) {
+        out.push(g.clone())
+    }
+    out.push("")
+    let rows = stat_rows(s, lang, units, layout)
+    let width: u64 = 0
+    for r in rows {
+        if r.key.len() > width {
+            width = r.key.len()
+        }
+    }
+    let stats_title = devmon.text.t(lang, "Stats")
+    out.push(stats_title)
+    for r in rows {
+        let pad = ""
+        if r.key.len() < width {
+            for _ in 0..(width - r.key.len()) {
+                pad.push(" ")
+            }
+        }
+        let key = r.key.clone()
+        out.push("  $key$pad  ${r.value}")
+    }
+    if s.processes.len() > 0 {
+        out.push("")
+        let title = devmon.text.t(lang, "Processes")
+        out.push(title)
+        for pl in process_lines(s, 5) {
+            out.push("  $pl")
+        }
+    }
+    if expanded {
+        out.push("")
+        let title = devmon.text.t(lang, "Details")
+        out.push(title)
+        if !s.os_line().is_empty() {
+            let k = devmon.text.t(lang, "OS")
+            let v = s.os_line()
+            out.push("  $k: $v")
+        }
+        if s.uptime > 0 {
+            let k = devmon.text.t(lang, "Uptime")
+            let v = devmon.format.uptime(s.uptime)
+            out.push("  $k: $v")
+        }
+        let k = devmon.text.t(lang, "Connection")
+        let v = devmon.config.SourceKind.label(.Local)
+        out.push("  $k: $v")
+    }
+    std.text.join(out, "\n")
+}
+
+/// "Debian 12 · encendido 5h 12m · v0.1.0", in the chosen language.
+pub fn subtitle(s: devmon.model.Snapshot, lang: devmon.text.Language) -> str {
+    let parts: Vec<str> = []
+    let os = s.os_line()
+    if !os.is_empty() {
+        parts.push(os)
+    }
+    if s.uptime > 0 {
+        let up = devmon.text.t(lang, "up")
+        let dur = devmon.format.uptime(s.uptime)
+        parts.push("$up $dur")
+    }
+    if !s.app_version.is_empty() {
+        let v = s.app_version.clone()
+        parts.push("v$v")
+    }
+    std.text.join(parts, " · ")
+}

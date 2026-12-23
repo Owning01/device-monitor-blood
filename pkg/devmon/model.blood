@@ -1,0 +1,209 @@
+namespace devmon.model
+
+/// Where the machine sits: a desk, a lap or a rack.
+@std.Json(rename_all: "lowercase")
+@derive(Copy, Eq, std.Show, std.Json)
+pub enum FormFactor {
+    Desktop
+    Laptop
+    Server
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Show, std.Json)
+pub struct Cpu {
+    pub name: str = ""
+    pub usage: Option<f32> = .None
+    pub cores: Vec<f32> = []
+    pub threads: u32 = 0
+    pub clock_mhz: Option<f32> = .None
+    pub temp: Option<f32> = .None
+    pub power: Option<f32> = .None
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Show, std.Json, Copy)
+pub struct Memory {
+    pub total: u64 = 0
+    pub used: u64 = 0
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Show, std.Json)
+pub struct Gpu {
+    pub name: str = ""
+    pub vendor: str = ""
+    pub usage: Option<f32> = .None
+    /// Hottest sensor of the card: the maximum of the three values below.
+    pub temp: Option<f32> = .None
+    /// Die temperature ("GPU" sensor).
+    pub temp_core: Option<f32> = .None
+    /// Hot spot, the hottest point of the die.
+    pub temp_hotspot: Option<f32> = .None
+    /// Memory junction temperature.
+    pub temp_mem: Option<f32> = .None
+    pub mem_used: Option<u64> = .None
+    pub mem_total: Option<u64> = .None
+    pub power: Option<f32> = .None
+    pub power_limit: Option<f32> = .None
+    pub fan: Option<f32> = .None
+    pub clock_mhz: Option<f32> = .None
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Show, std.Json)
+pub struct Disk {
+    pub name: str = ""
+    pub total: u64 = 0
+    pub used: u64 = 0
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(Copy, std.Show, std.Json)
+pub struct Net {
+    /// Bytes per second.
+    pub rx: f64 = 0.0
+    /// Bytes per second.
+    pub tx: f64 = 0.0
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(Copy, std.Show, std.Json)
+pub struct DiskIo {
+    /// Bytes per second.
+    pub read: f64 = 0.0
+    /// Bytes per second.
+    pub write: f64 = 0.0
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(Copy, std.Show, std.Json)
+pub struct Power {
+    /// Watts drawn by the CPU, measured when a sensor exists.
+    pub cpu: Option<f32> = .None
+    /// Watts drawn by the GPU, measured when a sensor exists.
+    pub gpu: Option<f32> = .None
+    /// Motherboard, disks, fans and RAM, always estimated.
+    pub other: Option<f32> = .None
+    /// Everything the machine draws at the wall.
+    pub total: Option<f32> = .None
+    /// True when at least one component was measured instead of estimated.
+    pub measured: bool = false
+}
+
+/// Extras that a phone turned into a small VPS reports: battery, free space
+/// and the ports listening on the machine. Absent on a normal PC.
+@std.Json(rename_all: "camelCase")
+@derive(std.Show, std.Json)
+pub struct Vps {
+    /// Battery charge, 0 to 100.
+    pub battery: Option<u8> = .None
+    /// True while the charger is enabled.
+    pub charging: Option<bool> = .None
+    pub disk_free: u64 = 0
+    pub disk_total: u64 = 0
+    /// TCP ports in listen state, sorted and without duplicates.
+    pub open_ports: Vec<u16> = []
+    /// `adbd` is running.
+    pub adbd: bool = false
+    /// `sshd` is running.
+    pub sshd: bool = false
+    /// Exact Debian version, when the agent runs inside the chroot.
+    pub debian: str = ""
+    /// Failed boot attempts counted by the boot monitor.
+    pub boot_failures: Option<u32> = .None
+}
+
+/// One process in the "who is eating the machine" list.
+@std.Json(rename_all: "camelCase")
+@derive(std.Show, std.Json)
+pub struct Process {
+    pub pid: u32 = 0
+    pub name: str = ""
+    /// Percent of one core times the core count, like Task Manager.
+    pub cpu: f32 = 0.0
+    /// Highest `cpu` seen since the agent started.
+    pub cpu_peak: f32 = 0.0
+    /// Resident memory in bytes.
+    pub mem: u64 = 0
+    /// Highest `mem` seen since the agent started.
+    pub mem_peak: u64 = 0
+    /// Dedicated GPU memory in bytes, when the driver reports it.
+    pub gpu_mem: Option<u64> = .None
+    /// Full path of the executable, when the system reports it.
+    pub exe: Option<str> = .None
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Show, std.Json)
+pub struct Snapshot {
+    pub id: str = ""
+    pub hostname: str = ""
+    pub platform: str = ""
+    pub os: str = ""
+    pub app_version: str = ""
+    pub uptime: u64 = 0
+    pub form_factor: FormFactor = .Desktop
+    pub cpu: Cpu = Cpu {}
+    pub memory: Memory = Memory {}
+    pub gpus: Vec<Gpu> = []
+    pub disks: Vec<Disk> = []
+    /// Fan speeds in RPM when a sensor reports them.
+    pub fans: Vec<f32> = []
+    pub net: Net = Net {}
+    pub disk_io: DiskIo = DiskIo {}
+    pub power: Power = Power {}
+    /// Heaviest processes, current value plus the peak since the agent started.
+    pub processes: Vec<Process> = []
+    /// Only present when the machine is a phone acting as a VPS.
+    pub vps: Option<Vps> = .None
+    /// Unix milliseconds when the sample was taken.
+    pub collected_at: u64 = 0
+}
+
+pub fn Snapshot.mem_percent(s: Snapshot) -> f32 {
+    if s.memory.total == 0 {
+        0.0
+    } else {
+        ((s.memory.used.to_f64() / s.memory.total.to_f64()) * 100.0).to_f32()
+    }
+}
+
+pub fn Snapshot.primary_gpu(s: Snapshot) -> Option<view Gpu> {
+    s.gpus.get_view(0)
+}
+
+pub fn Snapshot.gpu_percent(s: Snapshot) -> Option<f32> {
+    match s.primary_gpu() {
+        .Some(g) => g.usage
+        .None => .None
+    }
+}
+
+pub fn Snapshot.os_line(s: Snapshot) -> str {
+    if s.os.trim().is_empty() {
+        s.platform.clone()
+    } else {
+        s.os.clone()
+    }
+}
+
+/// Short human label: "Windows 11 Pro · up 5h 12m · v0.1.0"
+pub fn Snapshot.subtitle(s: Snapshot) -> str {
+    let parts = []
+    let os = s.os_line()
+    if !os.is_empty() {
+        parts.push(os)
+    }
+    if s.uptime > 0 {
+        let up = "up "
+        up.push(devmon.format.uptime(s.uptime))
+        parts.push(up)
+    }
+    if !s.app_version.is_empty() {
+        let v = "v"
+        v.push(s.app_version.clone())
+        parts.push(v)
+    }
+    std.text.join(parts, " · ")
+}

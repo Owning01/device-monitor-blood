@@ -1,0 +1,188 @@
+namespace devmon.format
+
+/// Temperature scale shown on the card.
+@std.Json(rename_all: "lowercase")
+@derive(Copy, Eq, std.Show, std.Json)
+pub enum Units {
+    Celsius
+    Fahrenheit
+}
+
+pub fn Units.label(u: Units) -> str {
+    match u {
+        .Celsius => "°C"
+        .Fahrenheit => "°F"
+    }
+}
+
+priv fn pow10(n: u64) -> f64 {
+    let p: f64 = 1.0
+    for _ in 0..n {
+        p *= 10.0
+    }
+    p
+}
+
+/// Round `v` to `decimals` places and always print that many digits: `fixed(59.4, 0)` is "59".
+pub fn fixed(v: f64, decimals: u64) -> str {
+    let p = pow10(decimals)
+    let scaled = (v * p).round().to_i64()
+    if decimals == 0 {
+        return "$scaled"
+    }
+    let neg = scaled < 0
+    let mag = if neg { -scaled } else { scaled }
+    let unit = p.to_i64()
+    let whole = mag / unit
+    let frac = mag % unit
+    let digits = "$frac"
+    let out = ""
+    if neg {
+        out.push("-")
+    }
+    out.push_u64(whole.to_u64())
+    out.push(".")
+    if digits.len() < decimals {
+        for _ in 0..(decimals - digits.len()) {
+            out.push("0")
+        }
+    }
+    out.push(digits)
+    out
+}
+
+/// One decimal, dropping a trailing ".0": `27.6`, `60`.
+pub fn trim_one(v: f64) -> str {
+    let tenths = (v * 10.0).round().to_i64()
+    let neg = tenths < 0
+    let mag = if neg { -tenths } else { tenths }
+    let whole = mag / 10
+    let frac = mag % 10
+    let out = ""
+    if neg {
+        out.push("-")
+    }
+    out.push_u64(whole.to_u64())
+    if frac != 0 {
+        out.push(".")
+        out.push_u64(frac.to_u64())
+    }
+    out
+}
+
+priv fn scale(n: f64) -> (f64, str) {
+    let a = if n < 0.0 { -n } else { n }
+    if a >= 1_000_000_000_000.0 {
+        (1_000_000_000_000.0, "TB")
+    } else if a >= 1_000_000_000.0 {
+        (1_000_000_000.0, "GB")
+    } else if a >= 1_000_000.0 {
+        (1_000_000.0, "MB")
+    } else if a >= 1_000.0 {
+        (1_000.0, "KB")
+    } else {
+        (1.0, "B")
+    }
+}
+
+pub fn bytes_f(n: f64) -> str {
+    let (div, unit) = scale(n)
+    let v = n / div
+    if unit == "B" {
+        let r = v.round().to_i64()
+        "$r B"
+    } else if v >= 100.0 {
+        let r = v.round().to_i64()
+        "$r $unit"
+    } else {
+        let t = trim_one(v)
+        "$t $unit"
+    }
+}
+
+pub fn bytes(n: u64) -> str {
+    bytes_f(n.to_f64())
+}
+
+/// "27.6 / 60 GB": the unit is taken from the total so both share it.
+pub fn pair_bytes(used: u64, total: u64) -> str {
+    if total == 0 {
+        return "—"
+    }
+    let (div, unit) = scale(total.to_f64())
+    let u = trim_one(used.to_f64() / div)
+    let t = trim_one(total.to_f64() / div)
+    "$u / $t $unit"
+}
+
+pub fn rate(bps: f64) -> str {
+    if bps < 1.0 {
+        return "0 B/s"
+    }
+    let (div, unit) = scale(bps)
+    let v = bps / div
+    if v >= 100.0 {
+        let r = v.round().to_i64()
+        "$r $unit/s"
+    } else {
+        let t = trim_one(v)
+        "$t $unit/s"
+    }
+}
+
+/// "12d 0h", "5h 12m", "41m"
+pub fn uptime(secs: u64) -> str {
+    let d = secs / 86_400
+    let h = (secs % 86_400) / 3600
+    let m = (secs % 3600) / 60
+    if d > 0 {
+        "${d}d ${h}h"
+    } else if h > 0 {
+        "${h}h ${m}m"
+    } else {
+        "${m}m"
+    }
+}
+
+pub fn temp_value(celsius: f32, units: Units) -> f32 {
+    match units {
+        .Celsius => celsius
+        .Fahrenheit => celsius * 9.0 / 5.0 + 32.0
+    }
+}
+
+pub fn temp(celsius: f32, units: Units) -> str {
+    let v = temp_value(celsius, units)
+    let r = (v.to_f64()).round().to_i64()
+    let u = units.label()
+    "$r$u"
+}
+
+pub fn watts(w: f32) -> str {
+    if w >= 1000.0 {
+        let t = fixed(w.to_f64() / 1000.0, 1)
+        "$t kW"
+    } else if w >= 10.0 {
+        let r = w.to_f64().round().to_i64()
+        "$r W"
+    } else {
+        let t = fixed(w.to_f64(), 1)
+        "$t W"
+    }
+}
+
+pub fn pct(v: f32) -> str {
+    let c = std.num.clamp(v, 0.0, 100.0)
+    let r = c.to_f64().round().to_i64()
+    "$r%"
+}
+
+pub fn mhz(v: f32) -> str {
+    if v >= 1000.0 {
+        let t = fixed(v.to_f64() / 1000.0, 2)
+        "$t GHz"
+    } else {
+        let r = v.to_f64().round().to_i64()
+        "$r MHz"
+    }
+}

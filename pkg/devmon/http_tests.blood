@@ -1,0 +1,84 @@
+namespace devmon.http
+
+test "parses_plain_host" {
+    let u = parse_url("http://192.168.1.20:7779")?
+    assert u.host == "192.168.1.20"
+    assert u.port == 7779
+    assert u.path == "/"
+}
+
+test "parses_path_and_defaults" {
+    let u = parse_url("http://vps/api/metrics")?
+    assert u.host == "vps"
+    assert u.port == 80
+    assert u.path == "/api/metrics"
+}
+
+test "rejects_https" {
+    let msg = try {
+        let _ = parse_url("https://vps")?
+        ""
+    } catch {
+        UrlError { msg } => msg
+    }
+    assert msg.contains("https is not supported")
+}
+
+test "rejects_a_missing_scheme" {
+    let msg = try {
+        let _ = parse_url("vps:7779")?
+        ""
+    } catch {
+        UrlError { msg } => msg
+    }
+    assert msg == "the address must start with http://"
+}
+
+test "parses_ipv6" {
+    let u = parse_url("http://[::1]:7779/api/metrics")?
+    assert u.host == "::1"
+    assert u.port == 7779
+    assert u.path == "/api/metrics"
+}
+
+test "builds_the_get_request" {
+    let u = parse_url("http://vps:7779/api/metrics")?
+    let req = request(u, "s3cret", "0.1.0")
+    assert req.starts_with("GET /api/metrics HTTP/1.1\r\nHost: vps:7779\r\n")
+    assert req.contains("Authorization: Bearer s3cret\r\n")
+    assert req.ends_with("\r\n\r\n")
+    let plain = parse_url("http://vps/api/metrics")?
+    assert request(plain, "", "0.1.0").contains("Host: vps\r\n")
+}
+
+test "finds_the_end_of_the_headers" {
+    let raw = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+    let end = header_end(raw) ?? 0
+    assert end == 38
+    assert content_length("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n") == .Some(2)
+    assert content_length("HTTP/1.1 200 OK\r\n") == .None
+}
+
+test "parses_a_plain_response" {
+    let raw = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}")
+    let r = parse_response(raw)?
+    assert r.status == "HTTP/1.1 200 OK"
+    assert r.body == "{\"ok\":true}"
+}
+
+test "decodes_a_chunked_body" {
+    let raw = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+    let r = parse_response(raw)?
+    assert r.body == "hello world"
+}
+
+test "an_error_status_carries_the_agent_message" {
+    let raw = std.bytes.of_str("HTTP/1.1 401 Unauthorized\r\nContent-Length: 13\r\n\r\nbad token\r\n\r\n")
+    let msg = try {
+        let _ = parse_response(raw)?
+        ""
+    } catch {
+        Error { msg } => msg
+    }
+    assert msg == "bad token"
+}

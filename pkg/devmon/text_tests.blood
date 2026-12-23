@@ -1,0 +1,36 @@
+namespace devmon.text
+
+test "captions_follow_the_language" {
+    assert t(.English, "Memory") == "Memory"
+    assert t(.Spanish, "Memory") == "Memoria"
+    assert t(.Spanish, "Power") == "Consumo"
+    assert t(.Spanish, "Network") == "Red"
+    assert t(.Spanish, "Processes…") == "Procesos…"
+}
+
+test "a_missing_translation_falls_back_to_english" {
+    assert t(.Spanish, "not a real caption") == "not a real caption"
+}
+
+test "sentences_are_built_at_runtime" {
+    assert devices_online(.Spanish, 2, 3) == "2 de 3 equipos en línea"
+    assert devices_online(.English, 2, 3) == "2 of 3 devices online"
+    assert end_task_question(.Spanish, "chrome", 1) == "¿Terminar chrome (1 proceso)?"
+    assert end_task_question(.English, "chrome", 4) == "End chrome (4 processes)?"
+    assert ended(.Spanish, 2) == "2 procesos terminados"
+    assert ended(.English, 1) == "Process ended"
+    assert offline_reason(.Spanish, "hace 5s") == "sin conexión · hace 5s"
+    assert ago_seconds(.Spanish, 5) == "hace 5s"
+    assert ago_minutes(.English, 3) == "3m ago"
+}
+
+test "the_built_in_device_name_is_translated" {
+    assert device_name(.Spanish, "This PC") == "Este equipo"
+    assert device_name(.Spanish, "Mi VPS") == "Mi VPS"
+}
+
+test "speed_errors_translate_their_prefix" {
+    assert speed_error(.Spanish, "download failed: timeout") == "falló la bajada: timeout"
+    assert speed_error(.Spanish, "the endpoint sent no data") == "el servidor no mandó datos"
+    assert speed_error(.English, "download failed: timeout") == "download failed: timeout"
+}

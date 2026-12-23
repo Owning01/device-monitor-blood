@@ -1,0 +1,70 @@
+namespace devmon.state
+
+priv fn sample_snapshot() -> devmon.model.Snapshot {
+    devmon.model.Snapshot {
+        hostname: "vps"
+        os: "Debian 12"
+        uptime: 5 * 3600 + 12 * 60
+        app_version: "0.1.0"
+        cpu: devmon.model.Cpu { usage: .Some(42.0) }
+        memory: devmon.model.Memory { total: 60_000_000_000, used: 27_600_000_000 }
+        gpus: [devmon.model.Gpu { usage: .Some(17.0) }]
+    }
+}
+
+test "a_good_sample_brings_the_device_online" {
+    let d = DeviceState.new(devmon.config.Source.local())
+    d.push(sample_snapshot(), 1000)
+    assert d.online && d.failures == 0
+    assert d.history.len() == 1
+    let s = d.history[0]
+    assert (s.cpu ?? 0.0) == 42.0
+    assert (s.gpu ?? 0.0) == 17.0
+    assert (s.mem ?? 0.0) > 45.9 && (s.mem ?? 0.0) < 46.1
+    assert d.subtitle(2, 2000, .English) == "Debian 12 · up 5h 12m · v0.1.0"
+    assert d.subtitle(2, 2000, .Spanish) == "Debian 12 · encendido 5h 12m · v0.1.0"
+}
+
+test "one_failed_poll_keeps_the_card_online" {
+    let d = DeviceState.new(devmon.config.Source.local())
+    d.push(sample_snapshot(), 1000)
+    d.mark_failed("timeout")
+    assert d.online && d.failures == 1
+    d.mark_failed("timeout")
+    assert !d.online && d.failures == 2
+    assert d.subtitle(2, 5000, .English) == "offline · last seen 4s ago"
+    assert d.subtitle(2, 5000, .Spanish) == "sin conexión · visto hace 4s"
+}
+
+test "a_device_that_never_answered_shows_the_reason" {
+    let d = DeviceState.new(devmon.config.Source.local())
+    d.mark_failed("cannot connect")
+    assert d.subtitle(2, 5000, .English) == "offline · cannot connect"
+    assert d.subtitle(2, 5000, .Spanish) == "sin conexión · cannot connect"
+}
+
+test "a_stale_sample_waits_for_the_next_one" {
+    let d = DeviceState.new(devmon.config.Source.local())
+    d.push(sample_snapshot(), 1000)
+    assert !d.is_stale(2, 5000)
+    assert !d.is_stale(2, 1000 + 8000)
+    assert d.is_stale(2, 1000 + 8001)
+    assert d.subtitle(2, 20_000, .Spanish) == "esperando la próxima muestra…"
+}
+
+test "history_keeps_only_the_cap" {
+    let d = DeviceState.new(devmon.config.Source.local())
+    for i in 0..(HISTORY_CAP + 5) {
+        d.push(sample_snapshot(), i)
+    }
+    assert d.history.len() == HISTORY_CAP
+    assert d.history[0].at == 5
+}
+
+test "names_are_shortened_for_the_card" {
+    assert short_cpu("13th Gen Intel(R) Core(TM) i9-13900K @ 3.00GHz") == "Intel Core i9-13900K"
+    assert short_cpu("AMD Ryzen 9 7950X 16-Core Processor") == "AMD Ryzen 9 7950X 16-Core"
+    assert short_gpu("NVIDIA GeForce RTX 3090") == "GeForce RTX 3090"
+    assert short_gpu("AMD Radeon RX 7900 XTX") == "AMD Radeon RX 7900 XTX"
+    assert short_cpu("") == "—"
+}

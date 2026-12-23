@@ -1,0 +1,335 @@
+namespace devmon.config
+
+pub const LOCAL_ID: str = "local"
+
+/// Chart window: how much history the card draws.
+@std.Json(rename_all: "lowercase")
+@derive(Copy, Eq, std.Show, std.Json)
+pub enum Range {
+    Min10
+    Hour
+    SixHours
+}
+
+pub fn Range.label(r: Range) -> str {
+    match r {
+        .Min10 => "10 min"
+        .Hour => "60 min"
+        .SixHours => "6 h"
+    }
+}
+
+/// How many 2-second samples fit in the range.
+pub fn Range.samples(r: Range) -> u64 {
+    match r {
+        .Min10 => 300
+        .Hour => 1800
+        .SixHours => 10_800
+    }
+}
+
+/// How many seconds the range covers.
+pub fn Range.seconds(r: Range) -> u64 {
+    match r {
+        .Min10 => 600
+        .Hour => 3600
+        .SixHours => 21_600
+    }
+}
+
+/// Label used in the chart legend, matching the original dashboard.
+pub fn Range.legend(r: Range) -> str {
+    match r {
+        .Min10 => "last 10 min"
+        .Hour => "last 60 min"
+        .SixHours => "last 6 hours"
+    }
+}
+
+/// Where a device's numbers come from.
+@std.Json(rename_all: "lowercase")
+@derive(Copy, Eq, std.Show, std.Json)
+pub enum SourceKind {
+    Local
+    Http
+    Ssh
+}
+
+pub fn SourceKind.label(k: SourceKind) -> str {
+    match k {
+        .Local => "This PC"
+        .Http => "Agent"
+        .Ssh => "SSH"
+    }
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Show, std.Json)
+pub struct Source {
+    pub id: str = ""
+    pub name: str = ""
+    pub kind: SourceKind = .Local
+    /// `http://host:port` for agent sources.
+    pub url: str = ""
+    /// Bearer token for agent sources.
+    pub token: str = ""
+    /// `user@host` for SSH sources.
+    pub target: str = ""
+    /// 0 means the default SSH port.
+    pub ssh_port: u16 = 0
+    /// Empty means `devmon-agent --once`.
+    pub ssh_command: str = ""
+    pub enabled: bool = true
+}
+
+pub fn Source.local() -> Source {
+    Source { id: LOCAL_ID.clone(), name: "This PC", kind: .Local, enabled: true }
+}
+
+pub fn Source.is_local(s: Source) -> bool {
+    s.kind == .Local
+}
+
+/// What the card shows under the name before the first sample arrives.
+pub fn Source.address(s: Source) -> str {
+    match s.kind {
+        .Local => "local"
+        .Http => s.url.clone()
+        .Ssh => {
+            if s.ssh_port > 0 {
+                let port = s.ssh_port
+                let host = s.target.clone()
+                "$host:$port"
+            } else {
+                s.target.clone()
+            }
+        }
+    }
+}
+
+pub fn Source.metrics_url(s: Source) -> str {
+    let base = s.url.trim()
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let trimmed = base[..end]
+    "$trimmed/api/metrics"
+}
+
+pub fn Source.ssh_command_line(s: Source) -> str {
+    let cmd = "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6"
+    if s.ssh_port > 0 {
+        cmd.push(" -p ")
+        cmd.push_u64(s.ssh_port.to_u64())
+    }
+    cmd.push(" ")
+    cmd.push(s.target.trim())
+    cmd.push(" ")
+    let program = if s.ssh_command.trim().is_empty() {
+        "devmon-agent --once"
+    } else {
+        s.ssh_command.trim()
+    }
+    cmd.push(program)
+    cmd
+}
+
+/// What the card shows and what every label says. Keys are stable strings
+/// (`gauges`, `chart`, `details`, `stat.cpu`, ...) so the editor lists them
+/// without a variant per element.
+@std.Json(rename_all: "camelCase")
+@derive(std.Show, std.Json)
+pub struct Layout {
+    pub hidden: Vec<str> = []
+    pub labels: Map<str, str> = Map.new()
+}
+
+pub fn Layout.new() -> Layout {
+    Layout { hidden: [], labels: Map.new() }
+}
+
+pub fn Layout.shows(l: Layout, key: str) -> bool {
+    for k in l.hidden {
+        if k == key {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Layout.set_shown(mut l: Layout, key: str, shown: bool) {
+    let hidden = !l.shows(key)
+    if shown && hidden {
+        l.hidden.retain { k => k != key }
+    } else if !shown && !hidden {
+        l.hidden.push(key.clone())
+    }
+}
+
+/// Custom label, or the default when the field is empty.
+pub fn Layout.label(l: Layout, key: str, default: str) -> str {
+    match l.labels.get_view(key) {
+        .Some(v) => {
+            let text = v.trim()
+            if text.is_empty() {
+                default.clone()
+            } else {
+                text.clone()
+            }
+        }
+        .None => default.clone()
+    }
+}
+
+pub fn Layout.set_label(mut l: Layout, key: str, value: str) {
+    if value.trim().is_empty() {
+        let _ = l.labels.remove(key)
+    } else {
+        // Stored as typed: trimming here would eat the space between two
+        // words as soon as it is typed.
+        l.labels.insert(key.clone(), value.clone())
+    }
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(Copy, std.Show, std.Json)
+pub struct WindowState {
+    pub x: f32 = 80.0
+    pub y: f32 = 80.0
+    pub width: f32 = 400.0
+    pub height: f32 = 520.0
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Show, std.Json)
+pub struct Config {
+    pub units: devmon.format.Units = .Celsius
+    pub range: Range = .Min10
+    /// Compact widget: one device at a time, always on top by default.
+    pub compact: bool = true
+    pub always_on_top: bool = true
+    pub poll_secs: u64 = 2
+    pub sources: Vec<Source> = []
+    pub window: Option<WindowState> = .None
+    pub selected: u64 = 0
+    pub layout: Layout = Layout.new()
+    pub language: devmon.text.Language = .Spanish
+}
+
+pub fn Config.new() -> Config {
+    Config { sources: [Source.local()], layout: Layout.new(), ..Config {} }
+}
+
+pub fn config_dir() -> str needs { std.sys.Env } {
+    match std.os.target() {
+        .Windows => {
+            let appdata = std.sys.Env.var("APPDATA") ?? "."
+            std.path.join(appdata, "devmon-widget")
+        }
+        _ => {
+            let base = match std.sys.Env.var("XDG_CONFIG_HOME") {
+                .Some(x) if !x.trim().is_empty() => x
+                _ => {
+                    let home = std.sys.Env.var("HOME") ?? "."
+                    std.path.join(home, ".config")
+                }
+            }
+            std.path.join(base, "devmon-widget")
+        }
+    }
+}
+
+pub fn Config.path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "config.json")
+}
+
+pub fn Config.load() -> Config needs { std.sys.Env, std.sys.Fs } {
+    let path = Config.path()
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let parsed: Option<Config> = try {
+        .Some(std.json.decode<Config>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let cfg = parsed ?? Config.new()
+    normalize(mut cfg)
+    cfg
+}
+
+/// Keep the local device first and every list field usable.
+pub fn normalize(mut c: Config) {
+    c.poll_secs = std.num.clamp(c.poll_secs, 1u64, 60u64)
+    let has_local = false
+    for s in c.sources {
+        if s.is_local() {
+            has_local = true
+        }
+    }
+    if !has_local {
+        let _ = try { c.sources.insert(0, Source.local())? } catch { std.NotFound { .. } => () }
+    }
+    // Exactly one local source.
+    let seen_local = false
+    let kept: Vec<Source> = []
+    for i in 0..c.sources.len() {
+        let s = c.sources.get(i) ?? Source.local()
+        if s.is_local() {
+            if !seen_local {
+                seen_local = true
+                kept.push(s)
+            }
+        } else {
+            kept.push(s)
+        }
+    }
+    c.sources = kept
+    // The local device is always first.
+    let local_at = 0
+    for i in 0..c.sources.len() {
+        if c.sources[i].is_local() {
+            local_at = i
+            break
+        }
+    }
+    if local_at != 0 {
+        let local = c.sources.get(local_at) ?? Source.local()
+        let rebuilt: Vec<Source> = [local]
+        for i in 0..c.sources.len() {
+            if i != local_at {
+                rebuilt.push(c.sources.get(i) ?? Source.local())
+            }
+        }
+        c.sources = rebuilt
+    }
+    for i in 0..c.sources.len() {
+        if c.sources[i].id.trim().is_empty() {
+            let new_id = if c.sources[i].is_local() {
+                LOCAL_ID.clone()
+            } else {
+                "dev-$i"
+            }
+            c.sources[i].id = new_id
+        }
+        if c.sources[i].name.trim().is_empty() {
+            let addr = c.sources[i].address()
+            c.sources[i].name = addr
+        }
+    }
+}
+
+pub fn save(c: Config) needs { std.sys.Env, std.sys.Fs } {
+    let dir = config_dir()
+    let dir_ok = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !dir_ok {
+        return
+    }
+    let json = std.json.encode(c)
+    let pretty = std.json.format_pretty(json.clone()) ?? json.clone()
+    let _ = try { std.sys.Fs.write_atomic(std.path.join(dir, "config.json"), std.bytes.of_str(pretty))? } catch { std.sys.IoError { .. } => () }
+}

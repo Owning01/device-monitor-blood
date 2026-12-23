@@ -1,0 +1,108 @@
+namespace devmon.config
+
+test "hiding_an_element_only_removes_it_once" {
+    let layout = Layout.new()
+    assert layout.shows("chart")
+    layout.set_shown("chart", false)
+    layout.set_shown("chart", false)
+    assert !layout.shows("chart")
+    assert layout.hidden.len() == 1 && layout.hidden[0] == "chart"
+    layout.set_shown("chart", true)
+    assert layout.shows("chart")
+    assert layout.hidden.is_empty()
+}
+
+test "a_label_falls_back_to_the_default_when_empty" {
+    let layout = Layout.new()
+    assert layout.label("stat.cpu", "CPU") == "CPU"
+    layout.set_label("stat.cpu", "Procesador")
+    assert layout.label("stat.cpu", "CPU") == "Procesador"
+    // Only spaces is the same as cleared.
+    layout.set_label("stat.cpu", "   ")
+    assert layout.label("stat.cpu", "CPU") == "CPU"
+}
+
+test "labels_keep_the_space_between_words" {
+    let layout = Layout.new()
+    layout.set_label("details", "More info ")
+    assert layout.label("details", "Details") == "More info"
+    assert (layout.labels.get_view("details") ?? "") == "More info "
+}
+
+test "the_layout_survives_a_config_round_trip" {
+    let cfg = Config.new()
+    cfg.layout.set_shown("chart", false)
+    cfg.layout.set_label("gauges.mem", "RAM")
+    let json = std.json.encode(cfg.clone())
+    let _ = dbg(json.clone())
+    let back: Config = std.json.decode<Config>(json)?
+    assert !back.layout.shows("chart")
+    assert back.layout.label("gauges.mem", "Memory") == "RAM"
+}
+
+test "defaults_match_the_original_config" {
+    let cfg = Config.new()
+    assert cfg.compact && cfg.always_on_top
+    assert cfg.poll_secs == 2
+    assert cfg.sources.len() == 1 && cfg.sources[0].is_local()
+    assert cfg.language == .Spanish
+    assert cfg.units == .Celsius
+}
+
+test "normalize_keeps_the_local_device_first" {
+    let cfg = Config.new()
+    let remote = Source { id: "dev-0", name: "vps", kind: .Http, url: "http://x:7779" }
+    let stray_local = Source.local()
+    cfg.sources = [remote, stray_local]
+    cfg.poll_secs = 600
+    normalize(mut cfg)
+    assert cfg.poll_secs == 60
+    assert cfg.sources.len() == 2
+    assert cfg.sources[0].is_local() && cfg.sources[0].id == "local"
+    assert cfg.sources[1].name == "vps"
+}
+
+test "normalize_names_an_address_only_source" {
+    let cfg = Config.new()
+    cfg.sources.push(Source { kind: .Ssh, target: "root@vps" })
+    normalize(mut cfg)
+    assert cfg.sources.len() == 2
+    assert cfg.sources[1].id == "dev-1"
+    assert cfg.sources[1].name == "root@vps"
+    assert cfg.sources[1].address() == "root@vps"
+}
+
+test "source_addresses_and_urls" {
+    let http = Source { kind: .Http, url: "http://192.168.1.20:7779/" }
+    assert http.metrics_url() == "http://192.168.1.20:7779/api/metrics"
+    let plain = Source { kind: .Http, url: "http://vps" }
+    assert plain.metrics_url() == "http://vps/api/metrics"
+    let ssh = Source { kind: .Ssh, target: "root@vps", ssh_port: 2222 }
+    assert ssh.address() == "root@vps:2222"
+    assert ssh.ssh_command_line().contains("-p 2222 root@vps devmon-agent --once")
+    let custom = Source { kind: .Ssh, target: "root@vps", ssh_command: "devmon-agent --json" }
+    assert custom.ssh_command_line().ends_with("root@vps devmon-agent --json")
+}
+
+test "config_loads_and_saves_on_disk" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+        std.sys.Env.Test.set("HOME", "/home/t")
+        let cfg = Config.new()
+        cfg.layout.set_label("stat.cpu", "Procesador")
+        save(cfg)
+        assert (std.sys.Fs.exists("/cfg/devmon-widget/config.json") ?? false)
+        let back = Config.load()
+        assert back.layout.label("stat.cpu", "CPU") == "Procesador"
+    }
+}
+
+test "a_broken_config_file_falls_back_to_defaults" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg2")
+        let _ = try { std.sys.Fs.make_dir_all("/cfg2/devmon-widget")? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.write_text("/cfg2/devmon-widget/config.json", "{not json")? } catch { std.sys.IoError { .. } => () }
+        let back = Config.load()
+        assert back.sources.len() == 1 && back.sources[0].is_local()
+    }
+}

@@ -1,0 +1,148 @@
+namespace devmon.app
+
+// Native window recreation of the Device Monitor card with pkg/ui: dark page,
+// the three gauges, the stat rows, the process list and three buttons.
+
+@derive(Copy, Eq, std.Show)
+pub enum Msg {
+    Refresh
+    ToggleDetails
+    ToggleLang
+    ToggleUnits
+}
+
+pub struct State {
+    pub lang: devmon.text.Language = .Spanish
+    pub units: devmon.format.Units = .Celsius
+    pub expanded: bool = false
+    pub layout: devmon.config.Layout = devmon.config.Layout.new()
+    pub snapshot: Option<devmon.model.Snapshot> = .None
+    pub collector: devmon.collect.Collector = devmon.collect.Collector.new()
+    pub subtitle: str = ""
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+priv fn refresh(mut s: State) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let snap = s.collector.sample(now_ms())
+    s.subtitle = devmon.render.subtitle(snap, s.lang)
+    s.snapshot = .Some(snap)
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let page = v.style(ui.Style.plain().with_bg(ui.Color.srgb(13, 13, 13, 1.0)).with_pad_all(14.0))
+    let card = v.style(ui.Style.plain().with_bg(ui.Color.srgb(26, 26, 25, 1.0)).with_radius(12.0).with_pad_all(12.0))
+    let title_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(240, 239, 236, 1.0)).with_font(ui.Font.sized(16.0, ui.FACE_SEMIBOLD)))
+    let name_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(240, 239, 236, 1.0)).with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)))
+    let body_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(195, 194, 183, 1.0)).with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)))
+    let muted_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(137, 135, 129, 1.0)).with_font(ui.Font.sized(11.0, ui.FACE_REGULAR)))
+    let mono_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(195, 194, 183, 1.0)).with_font(ui.Font.sized(12.0, ui.FACE_MONO)))
+    let cpu_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(57, 135, 229, 1.0)).with_font(ui.Font.sized(13.0, ui.FACE_MONO)))
+    let gpu_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(217, 89, 38, 1.0)).with_font(ui.Font.sized(13.0, ui.FACE_MONO)))
+    let mem_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(25, 158, 112, 1.0)).with_font(ui.Font.sized(13.0, ui.FACE_MONO)))
+    let btn_style = v.style(ui.Style.plain().with_bg(ui.Color.srgb(35, 35, 33, 1.0)).with_hover_bg(ui.Color.srgb(44, 44, 42, 1.0)).with_color(ui.Color.srgb(240, 239, 236, 1.0)).with_radius(8.0).with_pad_xy(10.0, 6.0).with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)))
+
+    v.col("page", ui.Box { style: page, gap: 10.0 }, { mut v =>
+        v.text("title", "Device Monitor", title_style)
+        match s.snapshot {
+            .Some(snap) => {
+                let host = if snap.hostname.is_empty() { "—" } else { snap.hostname.clone() }
+                v.text("host", host, name_style)
+                v.text("subtitle", s.subtitle.clone(), muted_style)
+                v.col("card", ui.Box { style: card, gap: 6.0 }, { mut v =>
+                    let gauges = devmon.render.gauge_lines(snap, s.lang, s.units, s.layout)
+                    for i in 0..gauges.len() {
+                        let gstyle = match i {
+                            0 => cpu_style
+                            1 => gpu_style
+                            _ => mem_style
+                        }
+                        v.text("gauge-$i", gauges[i].clone(), gstyle)
+                    }
+                    let rows = devmon.render.stat_rows(snap, s.lang, s.units, s.layout)
+                    for i in 0..rows.len() {
+                        let r = rows[i]
+                        let key = r.key.clone()
+                        let value = r.value.clone()
+                        v.row("stat-$i", ui.Box { gap: 8.0 }, { mut v =>
+                            v.text("k", key, muted_style)
+                            v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
+                            v.text("v", value, body_style)
+                        })
+                    }
+                })
+                if s.expanded {
+                    v.col("processes", ui.Box { style: card, gap: 4.0 }, { mut v =>
+                        v.text("processes-title", devmon.text.t(s.lang, "Processes"), name_style)
+                        let lines = devmon.render.process_lines(snap, 8)
+                        if lines.len() == 0 {
+                            v.text("no-procs", devmon.text.t(s.lang, "The agent has not reported processes yet"), muted_style)
+                        }
+                        for i in 0..lines.len() {
+                            v.text("proc-$i", lines[i].clone(), mono_style)
+                        }
+                    })
+                }
+            }
+            .None => v.text("waiting", devmon.text.t(s.lang, "waiting for data"), muted_style)
+        }
+        v.row("buttons", ui.Box { gap: 8.0, align: .Center }, { mut v =>
+            v.button_styled("refresh", devmon.text.t(s.lang, "Refresh now"), btn_style, Msg.Refresh)
+            let details_label = if s.expanded {
+                devmon.text.t(s.lang, "Done")
+            } else {
+                devmon.text.t(s.lang, "Details")
+            }
+            v.button_styled("details", details_label, btn_style, Msg.ToggleDetails)
+            v.button_styled("lang", s.lang.label(), btn_style, Msg.ToggleLang)
+            v.button_styled("units", s.units.label(), btn_style, Msg.ToggleUnits)
+        })
+    })
+}
+
+priv fn apply(mut s: State, move msg: Msg) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match move msg {
+        .Refresh => refresh(mut s)
+        .ToggleDetails => s.expanded = !s.expanded
+        .ToggleLang => {
+            s.lang = match s.lang {
+                .Spanish => .English
+                .English => .Spanish
+            }
+            match s.snapshot {
+                .Some(snap) => s.subtitle = devmon.render.subtitle(snap, s.lang)
+                .None => {}
+            }
+        }
+        .ToggleUnits => {
+            s.units = match s.units {
+                .Celsius => .Fahrenheit
+                .Fahrenheit => .Celsius
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host } {
+        let cfg = devmon.config.Config.load()
+        let collector = devmon.collect.Collector.new()
+        let state = State {
+            lang: cfg.language
+            units: cfg.units
+            expanded: false
+            layout: cfg.layout
+            collector
+        }
+        // First sample primes the counters; the second one has real deltas.
+        refresh(mut state)
+        std.sys.Clock.sleep(std.time.nanos(200_000_000))
+        refresh(mut state)
+        ui.app.run("Device Monitor", 400.0, 620.0, state, draw, { mut s, move msg, mut cmds =>
+            apply(mut s, move msg)
+            cmds.after(std.time.nanos(2_000_000_000), Msg.Refresh)
+        })
+    }
+}

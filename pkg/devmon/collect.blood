@@ -1,0 +1,490 @@
+namespace devmon.collect
+
+// Linux collector: reads /proc and /sys the same way the Rust agent reads
+// Windows counters, and turns them into the shared Snapshot model.
+
+@derive(Copy, std.Show)
+pub struct CpuTimes {
+    pub total: u64 = 0
+    pub idle: u64 = 0
+}
+
+@derive(std.Show)
+pub struct ProcStat {
+    pub pid: u32 = 0
+    pub name: str = ""
+    pub ticks: u64 = 0
+    pub rss_pages: u64 = 0
+}
+
+@derive(std.Show)
+pub struct CpuInfo {
+    pub model: str = ""
+    pub mhz: Option<f32> = .None
+    pub threads: u32 = 0
+}
+
+@derive(Copy, std.Show)
+pub struct Peak {
+    pub cpu: f32 = 0.0
+    pub mem: u64 = 0
+    pub ticks: u64 = 0
+}
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(s)? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+}
+
+priv fn parse_f64_or(s: str, fallback: f64) -> f64 {
+    std.num.parse_f64(s) ?? fallback
+}
+
+priv fn nth_number(line: str, n: u64) -> u64 {
+    let parts = std.text.split_whitespace(line)
+    if n >= parts.len() {
+        return 0
+    }
+    parse_u64_or(parts[n], 0)
+}
+
+/// First line of /proc/stat: total and idle jiffies since boot.
+pub fn parse_cpu_times(stat: str) -> Option<CpuTimes> {
+    for line in stat.lines() {
+        if line.starts_with("cpu ") {
+            let parts = std.text.split_whitespace(line)
+            if parts.len() < 5 {
+                return .None
+            }
+            let total: u64 = 0
+            let idle: u64 = 0
+            for i in 1..parts.len() {
+                if i > 8 {
+                    break
+                }
+                let v = parse_u64_or(parts[i], 0)
+                total += v
+                if i == 4 || i == 5 {
+                    idle += v
+                }
+            }
+            return .Some(CpuTimes { total, idle })
+        }
+    }
+    .None
+}
+
+/// One entry per core: the `cpu0`, `cpu1`, ... lines of /proc/stat.
+pub fn parse_core_times(stat: str) -> Vec<CpuTimes> {
+    let out: Vec<CpuTimes> = []
+    for line in stat.lines() {
+        if line.starts_with("cpu") && line.len() > 3 && line.byte(3) >= '0' && line.byte(3) <= '9' {
+            let parts = std.text.split_whitespace(line)
+            if parts.len() < 5 {
+                continue
+            }
+            let total: u64 = 0
+            let idle: u64 = 0
+            for i in 1..parts.len() {
+                if i > 8 {
+                    break
+                }
+                let v = parse_u64_or(parts[i], 0)
+                total += v
+                if i == 4 || i == 5 {
+                    idle += v
+                }
+            }
+            out.push(CpuTimes { total, idle })
+        }
+    }
+    out
+}
+
+/// Busy share between two readings, 0 to 100.
+pub fn cpu_usage(prev: CpuTimes, cur: CpuTimes) -> Option<f32> {
+    if cur.total <= prev.total {
+        return .None
+    }
+    let dt = cur.total - prev.total
+    let di = if cur.idle > prev.idle { cur.idle - prev.idle } else { 0 }
+    let busy = if dt > di { dt - di } else { 0 }
+    .Some((busy.to_f64() / dt.to_f64() * 100.0).to_f32())
+}
+
+pub fn parse_meminfo(text: str) -> devmon.model.Memory {
+    let total_kb: u64 = 0
+    let avail_kb: u64 = 0
+    let free_kb: u64 = 0
+    for line in text.lines() {
+        if line.starts_with("MemTotal:") {
+            total_kb = nth_number(line, 1)
+        } else if line.starts_with("MemAvailable:") {
+            avail_kb = nth_number(line, 1)
+        } else if line.starts_with("MemFree:") {
+            free_kb = nth_number(line, 1)
+        }
+    }
+    let avail = if avail_kb > 0 { avail_kb } else { free_kb }
+    let total = total_kb * 1024
+    let avail_bytes = avail * 1024
+    let used = if total > avail_bytes { total - avail_bytes } else { 0 }
+    devmon.model.Memory { total, used }
+}
+
+/// Seconds since boot: the first number of /proc/uptime.
+pub fn parse_uptime(text: str) -> u64 {
+    let parts = std.text.split_whitespace(text)
+    if parts.len() == 0 {
+        return 0
+    }
+    parse_f64_or(parts[0], 0.0).to_u64()
+}
+
+/// Total bytes received and sent, loopback excluded.
+pub fn parse_net_dev(text: str) -> (u64, u64) {
+    let rx: u64 = 0
+    let tx: u64 = 0
+    for line in text.lines() {
+        let colon = try { line.find(":")? } catch { std.NotFound { .. } => continue }
+        let name = line[..colon].trim()
+        if name == "lo" || name.is_empty() {
+            continue
+        }
+        let rest = line[colon + 1..]
+        let parts = std.text.split_whitespace(rest)
+        if parts.len() < 9 {
+            continue
+        }
+        rx += parse_u64_or(parts[0], 0)
+        tx += parse_u64_or(parts[8], 0)
+    }
+    (rx, tx)
+}
+
+/// Sectors read and written across every block device.
+pub fn parse_diskstats(text: str) -> (u64, u64) {
+    let read: u64 = 0
+    let write: u64 = 0
+    for line in text.lines() {
+        let parts = std.text.split_whitespace(line)
+        if parts.len() < 10 {
+            continue
+        }
+        read += parse_u64_or(parts[5], 0)
+        write += parse_u64_or(parts[9], 0)
+    }
+    (read, write)
+}
+
+/// PRETTY_NAME from /etc/os-release, without the quotes.
+pub fn parse_os_release(text: str) -> str {
+    for line in text.lines() {
+        if line.starts_with("PRETTY_NAME=") {
+            let value = line["PRETTY_NAME=".len()..].trim()
+            if value.len() >= 2 && value.byte(0) == '"' && value.byte(value.len() - 1) == '"' {
+                return value[1..(value.len() - 1)].clone()
+            }
+            return value.clone()
+        }
+    }
+    ""
+}
+
+pub fn parse_cpuinfo(text: str) -> CpuInfo {
+    let model = ""
+    let mhz: Option<f32> = .None
+    let threads: u32 = 0
+    for line in text.lines() {
+        if line.starts_with("processor") {
+            threads += 1
+        } else if line.starts_with("model name") {
+            if model.is_empty() {
+                let colon = try { line.find(":")? } catch { std.NotFound { .. } => continue }
+                model = line[colon + 1..].trim().clone()
+            }
+        } else if line.starts_with("cpu MHz") {
+            if mhz.is_none() {
+                let colon = try { line.find(":")? } catch { std.NotFound { .. } => continue }
+                let v = parse_f64_or(line[colon + 1..].trim(), 0.0)
+                if v > 0.0 {
+                    mhz = .Some(v.to_f32())
+                }
+            }
+        }
+    }
+    CpuInfo { model, mhz, threads }
+}
+
+/// One line of /proc/<pid>/stat: name, cpu ticks and resident pages.
+pub fn parse_proc_stat(text: str) -> Option<ProcStat> {
+    let open = try { text.find("(")? } catch { std.NotFound { .. } => return .None }
+    let close = try { text.rfind(")")? } catch { std.NotFound { .. } => return .None }
+    if close <= open {
+        return .None
+    }
+    let name = text[(open + 1)..close].clone()
+    let rest = text[(close + 1)..].trim()
+    let parts = std.text.split_whitespace(rest)
+    if parts.len() < 22 {
+        return .None
+    }
+    let utime = parse_u64_or(parts[11], 0)
+    let stime = parse_u64_or(parts[12], 0)
+    let rss = parse_u64_or(parts[21], 0)
+    let pid_text = text[..open].trim()
+    let pid = parse_u64_or(pid_text, 0)
+    .Some(ProcStat { pid: std.u64.to_u32(pid), name, ticks: utime + stime, rss_pages: rss })
+}
+
+/// Millidegrees (or degrees) from a thermal sensor file.
+pub fn parse_temp(text: str) -> Option<f32> {
+    let v = try { std.num.parse_i64(text.trim())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let f = v.to_f64()
+    if f > 1000.0 || f < -1000.0 {
+        .Some((f / 1000.0).to_f32())
+    } else {
+        .Some(f.to_f32())
+    }
+}
+
+/// `df -kP` output: one Disk per real filesystem.
+pub fn parse_df(text: str) -> Vec<devmon.model.Disk> {
+    let out: Vec<devmon.model.Disk> = []
+    for line in text.lines() {
+        let parts = std.text.split_whitespace(line)
+        if parts.len() < 6 {
+            continue
+        }
+        let device = parts[0]
+        if !device.starts_with("/dev/") {
+            continue
+        }
+        let total_kb = parse_u64_or(parts[1], 0)
+        let used_kb = parse_u64_or(parts[2], 0)
+        if total_kb == 0 {
+            continue
+        }
+        let mount = parts[5]
+        out.push(devmon.model.Disk { name: mount.clone(), total: total_kb * 1024, used: used_kb * 1024 })
+    }
+    out
+}
+
+// ---- host side ------------------------------------------------------------
+
+pub struct Collector {
+    prev_cpu: Option<CpuTimes> = .None
+    prev_cores: Vec<CpuTimes> = []
+    prev_net: Option<(u64, u64)> = .None
+    prev_disk: Option<(u64, u64)> = .None
+    prev_at_ms: Option<u64> = .None
+    prev_total: u64 = 0
+    peaks: Map<u32, Peak> = Map.new()
+    started_at: u64 = 0
+    hostname: str = ""
+    os: str = ""
+    cpu_name: str = ""
+    threads: u32 = 0
+    form: devmon.model.FormFactor = .Desktop
+}
+
+pub fn Collector.new() -> Collector {
+    Collector { peaks: Map.new() }
+}
+
+priv fn read_or(path: str, fallback: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => fallback.clone(), std.Malformed { .. } => fallback.clone() }
+}
+
+priv fn rate_per_sec(delta: u64, dt_ms: u64) -> f64 {
+    if dt_ms == 0 {
+        return 0.0
+    }
+    delta.to_f64() * 1000.0 / dt_ms.to_f64()
+}
+
+/// Read every counter once and build the snapshot the card draws.
+pub fn Collector.sample(mut c: Collector, now_ms: u64) -> devmon.model.Snapshot needs { std.sys.Fs, std.sys.Process } {
+    let stat = read_or("/proc/stat", "")
+    let cur_cpu = parse_cpu_times(stat)
+    let cur_cores = parse_core_times(stat)
+
+    let usage: Option<f32> = match c.prev_cpu {
+        .Some(prev) => match cur_cpu {
+            .Some(cur) => cpu_usage(prev, cur)
+            .None => .None
+        }
+        .None => .None
+    }
+
+    let cores: Vec<f32> = []
+    for i in 0..cur_cores.len() {
+        let prev = c.prev_cores.get_view(i)
+        match prev {
+            .Some(p) => {
+                match cpu_usage(p.clone(), cur_cores[i]) {
+                    .Some(u) => cores.push(u)
+                    .None => cores.push(0.0)
+                }
+            }
+            .None => cores.push(0.0)
+        }
+    }
+
+    let dt_ms = match c.prev_at_ms {
+        .Some(t) => if now_ms > t { now_ms - t } else { 0 }
+        .None => 0
+    }
+
+    let mem = parse_meminfo(read_or("/proc/meminfo", ""))
+    let uptime = parse_uptime(read_or("/proc/uptime", ""))
+    let net_now = parse_net_dev(read_or("/proc/net/dev", ""))
+    let disk_now = parse_diskstats(read_or("/proc/diskstats", ""))
+
+    let net = match c.prev_net {
+        .Some(prev) => devmon.model.Net {
+            rx: rate_per_sec(if net_now.0 > prev.0 { net_now.0 - prev.0 } else { 0 }, dt_ms)
+            tx: rate_per_sec(if net_now.1 > prev.1 { net_now.1 - prev.1 } else { 0 }, dt_ms)
+        }
+        .None => devmon.model.Net {}
+    }
+    let disk_io = match c.prev_disk {
+        .Some(prev) => devmon.model.DiskIo {
+            read: rate_per_sec(if disk_now.0 > prev.0 { disk_now.0 - prev.0 } else { 0 } * 512, dt_ms)
+            write: rate_per_sec(if disk_now.1 > prev.1 { disk_now.1 - prev.1 } else { 0 } * 512, dt_ms)
+        }
+        .None => devmon.model.DiskIo {}
+    }
+
+    if c.started_at == 0 {
+        c.started_at = now_ms
+        c.hostname = read_or("/proc/sys/kernel/hostname", "").trim().clone()
+        c.os = parse_os_release(read_or("/etc/os-release", ""))
+        let info = parse_cpuinfo(read_or("/proc/cpuinfo", ""))
+        c.cpu_name = info.model
+        c.threads = info.threads
+        let battery = read_or("/sys/class/power_supply/BAT0/capacity", "")
+        if !battery.trim().is_empty() {
+            c.form = .Laptop
+        }
+    }
+
+    let info = parse_cpuinfo(read_or("/proc/cpuinfo", ""))
+    let temp: Option<f32> = match parse_temp(read_or("/sys/class/thermal/thermal_zone0/temp", "")) {
+        .Some(t) => Option<f32>.Some(t)
+        .None => parse_temp(read_or("/sys/class/hwmon/hwmon0/temp1_input", ""))
+    }
+
+    let total_ticks = match cur_cpu {
+        .Some(cur) => cur.total
+        .None => 0
+    }
+    let processes = c.scan_processes(total_ticks, dt_ms)
+    let disks = parse_df(run_df())
+    let power = devmon.power.estimate(usage, .None, c.threads, c.form, .None, disks.len())
+
+    let snapshot = devmon.model.Snapshot {
+        id: "local"
+        hostname: c.hostname.clone()
+        platform: "linux"
+        os: c.os.clone()
+        app_version: "0.1.0"
+        uptime
+        form_factor: c.form
+        cpu: devmon.model.Cpu {
+            name: c.cpu_name.clone()
+            usage
+            cores
+            threads: c.threads
+            clock_mhz: info.mhz
+            temp
+            power: power.cpu
+        }
+        memory: mem
+        gpus: []
+        disks
+        fans: []
+        net
+        disk_io
+        power
+        processes
+        vps: .None
+        collected_at: now_ms
+    }
+
+    c.prev_cpu = cur_cpu
+    c.prev_cores = cur_cores
+    c.prev_net = .Some(net_now)
+    c.prev_disk = .Some(disk_now)
+    c.prev_at_ms = .Some(now_ms)
+    c.prev_total = total_ticks
+    snapshot
+}
+
+priv fn run_df() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("df")
+    std.sys.arg(mut cmd, "-kP")
+    let out = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } => return "", std.sys.Nonzero { .. } => return "" }
+    out.stdout.clone()
+}
+
+priv fn Collector.scan_processes(mut c: Collector, total_ticks: u64, dt_ms: u64) -> Vec<devmon.model.Process> needs { std.sys.Fs } {
+    let out: Vec<devmon.model.Process> = []
+    let entries = try { std.sys.Fs.list("/proc")? } catch { std.sys.IoError { .. } => return out }
+    let dt_total = if total_ticks > c.prev_total { total_ticks - c.prev_total } else { 0 }
+    for e in entries {
+        let name = e.name.clone()
+        if name.is_empty() || name.byte(0) < '0' || name.byte(0) > '9' {
+            continue
+        }
+        let pid = parse_u64_or(name, 0)
+        if pid == 0 {
+            continue
+        }
+        let stat = read_or("/proc/$name/stat", "")
+        if stat.is_empty() {
+            continue
+        }
+        let ps = match parse_proc_stat(stat) {
+            .Some(p) => p
+            .None => continue
+        }
+        let mem = ps.rss_pages * 4096
+        let prev_peak = match c.peaks.get_view(ps.pid) {
+            .Some(p) => Peak { cpu: p.cpu, mem: p.mem, ticks: p.ticks }
+            .None => Peak {}
+        }
+        // CPU ticks used since the previous sample; a new process counts all of them.
+        let delta_ticks = if ps.ticks > prev_peak.ticks { ps.ticks - prev_peak.ticks } else { 0 }
+        let cpu: f32 = if dt_total > 0 && dt_ms > 0 {
+            // share of the whole machine since the previous sample
+            (delta_ticks.to_f64() / dt_total.to_f64() * 100.0).to_f32()
+        } else {
+            0.0
+        }
+        let peak = Peak {
+            cpu: std.num.max(prev_peak.cpu, cpu)
+            mem: std.num.max(prev_peak.mem, mem)
+            ticks: ps.ticks
+        }
+        c.peaks.insert(ps.pid, peak)
+        out.push(devmon.model.Process {
+            pid: ps.pid
+            name: ps.name
+            cpu
+            cpu_peak: peak.cpu
+            mem
+            mem_peak: peak.mem
+            gpu_mem: .None
+            exe: .None
+        })
+    }
+    out.sort_by { a, b => {
+        let c1 = Ord.cmp(b.cpu, a.cpu)
+        if c1 != .Equal { c1 } else { Ord.cmp(b.mem, a.mem) }
+    } }
+    if out.len() > 8 {
+        out.truncate(8)
+    }
+    out
+}

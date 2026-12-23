@@ -1,0 +1,127 @@
+namespace devmon.render
+
+priv fn demo_snapshot() -> devmon.model.Snapshot {
+    devmon.model.Snapshot {
+        id: "local"
+        hostname: "vps"
+        platform: "linux"
+        os: "Debian 12"
+        app_version: "0.1.0"
+        uptime: 5 * 3600 + 12 * 60
+        cpu: devmon.model.Cpu {
+            name: "AMD Ryzen 9 7950X 16-Core Processor"
+            usage: .Some(42.0)
+            threads: 32
+            clock_mhz: .Some(4500.0)
+            temp: .Some(59.4)
+            power: .Some(60.0)
+        }
+        memory: devmon.model.Memory { total: 60_000_000_000, used: 27_600_000_000 }
+        gpus: [devmon.model.Gpu {
+            name: "NVIDIA GeForce RTX 3090"
+            usage: .Some(17.0)
+            temp: .Some(52.0)
+            mem_used: .Some(6_000_000_000)
+            mem_total: .Some(24_000_000_000)
+            power: .Some(45.0)
+            fan: .Some(1200.0)
+            clock_mhz: .Some(1485.0)
+        }]
+        disks: [devmon.model.Disk { name: "/", total: 1_000_000_000_000, used: 27_000_000_000 }]
+        net: devmon.model.Net { rx: 1_500_000.0, tx: 53_000.0 }
+        disk_io: devmon.model.DiskIo { read: 12_000_000.0, write: 3_400_000.0 }
+        power: devmon.model.Power { cpu: .Some(60.0), gpu: .Some(45.0), other: .Some(28.0), total: .Some(78.0), measured: false }
+        processes: [devmon.model.Process { pid: 42, name: "llama-server", cpu: 33.3, mem: 1_500_000_000 }]
+    }
+}
+
+test "bar_fills_by_percentage" {
+    assert bar(50.0, 10) == "█████░░░░░"
+    assert bar(0.0, 4) == "░░░░"
+    assert bar(100.0, 4) == "████"
+    assert bar(250.0, 4) == "████"
+}
+
+test "gauges_show_usage_temp_and_memory" {
+    let s = demo_snapshot()
+    let lines = gauge_lines(s.clone(), .English, .Celsius, devmon.config.Layout.new())
+    assert lines.len() == 3
+    assert lines[0].contains("CPU") && lines[0].contains("42%") && lines[0].contains("59°C") && lines[0].contains("4.50 GHz")
+    assert lines[1].contains("GPU") && lines[1].contains("17%") && lines[1].contains("52°C") && lines[1].contains("45 W")
+    assert lines[2].contains("Memory") && lines[2].contains("46%") && lines[2].contains("27.6 / 60 GB")
+    let es = gauge_lines(s.clone(), .Spanish, .Fahrenheit, devmon.config.Layout.new())
+    assert es[2].contains("Memoria")
+}
+
+test "the_compact_card_shows_every_block" {
+    let s = demo_snapshot()
+    let text = show(s.clone(), "Debian 12 · up 5h 12m · v0.1.0", .Spanish, .Celsius, devmon.config.Layout.new(), false)
+    assert text.contains("Device Monitor")
+    assert text.contains("vps")
+    assert text.contains("Debian 12 · up 5h 12m")
+    assert text.contains("Memoria")
+    assert text.contains("Consumo")
+    assert text.contains("78 W (est.)")
+    assert text.contains("1.5 MB/s")
+    assert text.contains("53 KB/s")
+    assert text.contains("12 MB/s")
+    assert text.contains("3.4 MB/s")
+    assert text.contains("27.6 / 60 GB")
+    assert text.contains("llama-server")
+    assert text.contains("33%")
+    assert text.contains("1.5 GB")
+    assert !text.contains("Detalles")
+}
+
+test "the_expanded_card_adds_the_details_list" {
+    let s = demo_snapshot()
+    let text = show(s.clone(), "", .Spanish, .Celsius, devmon.config.Layout.new(), true)
+    assert text.contains("Detalles")
+    assert text.contains("Sistema operativo: Debian 12")
+    assert text.contains("Encendido: 5h 12m")
+    assert text.contains("Conexión: This PC")
+}
+
+test "hidden_elements_and_custom_labels_apply" {
+    let layout = devmon.config.Layout.new()
+    layout.set_shown("gauges.gpu", false)
+    layout.set_label("gauges.cpu", "Procesador")
+    let s = demo_snapshot()
+    let lines = gauge_lines(s.clone(), .Spanish, .Celsius, layout.clone())
+    assert lines.len() == 2
+    assert lines[0].starts_with("Procesador")
+    assert !lines[0].contains("GPU")
+}
+
+test "a_device_without_gpu_says_so" {
+    let s = devmon.model.Snapshot { hostname: "box", cpu: devmon.model.Cpu { usage: .Some(3.0) } }
+    let lines = gauge_lines(s, .Spanish, .Celsius, devmon.config.Layout.new())
+    assert lines[1].contains("sin GPU")
+}
+
+test "vps_extras_are_listed" {
+    let s = devmon.model.Snapshot {
+        hostname: "phone"
+        vps: .Some(devmon.model.Vps {
+            battery: .Some(87)
+            charging: .Some(true)
+            disk_free: 20_000_000_000
+            disk_total: 64_000_000_000
+            open_ports: [22, 7779]
+            sshd: true
+            adbd: true
+            debian: "12.5"
+            boot_failures: .Some(2)
+        })
+    }
+    let text = show(s, "", .Spanish, .Celsius, devmon.config.Layout.new(), false)
+    assert text.contains("Batería")
+    assert text.contains("87%")
+    assert text.contains("cargando")
+    assert text.contains("Disco libre")
+    assert text.contains("20 GB")
+    assert text.contains("22, 7779")
+    assert text.contains("adbd sshd")
+    assert text.contains("12.5")
+    assert text.contains("Boot failures")
+}

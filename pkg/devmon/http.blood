@@ -1,0 +1,242 @@
+namespace devmon.http
+
+// Minimal HTTP/1.1 client for talking to `devmon-agent` over plain HTTP.
+// No TLS on purpose: the agent is meant to sit on a LAN, a Tailscale network
+// or behind an SSH tunnel.
+
+pub struct UrlError {
+    pub msg: str
+}
+
+@derive(std.Show, Eq)
+pub struct ParsedUrl {
+    pub host: str
+    pub port: u16
+    pub path: str
+}
+
+pub struct Error {
+    pub msg: str
+}
+
+@derive(std.Show, Eq)
+pub struct Response {
+    pub status: str
+    pub body: str
+}
+
+priv fn all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_url(input: str) -> ParsedUrl fails { UrlError } {
+    let s = input.trim()
+    if s.is_empty() {
+        fail UrlError { msg: "enter an address" }
+    }
+    if s.starts_with("https://") {
+        fail UrlError { msg: "https is not supported: use http:// through Tailscale or an SSH tunnel" }
+    }
+    if !s.starts_with("http://") {
+        fail UrlError { msg: "the address must start with http://" }
+    }
+    let rest = s["http://".len()..]
+    let slash = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
+    let authority = rest[..slash]
+    let path = if slash < rest.len() { rest[slash..].clone() } else { "/" }
+    if authority.is_empty() {
+        fail UrlError { msg: "missing host" }
+    }
+
+    let host = ""
+    let port: u16 = 80
+    if authority.starts_with("[") {
+        let inner = authority["[".len()..]
+        let close = try { inner.find("]")? } catch { std.NotFound { .. } => fail UrlError { msg: "bad IPv6 address" } }
+        host = inner[..close].clone()
+        let after = inner[close + 1..]
+        if after.starts_with(":") {
+            let p = after[":".len()..]
+            let parsed = try { std.num.parse_u64(p)? } catch { std.Malformed { .. } => 80u64, std.Overflow { .. } => 80u64 }
+            port = std.u64.to_u16(parsed)
+        }
+    } else {
+        let colon = authority.len()
+        for i in 0..authority.len() {
+            if authority.byte(i) == ':' {
+                colon = i
+            }
+        }
+        if colon < authority.len() {
+            let p = authority[colon + 1..]
+            if all_digits(p) {
+                let parsed = try { std.num.parse_u64(p)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+                if parsed > 65535 {
+                    fail UrlError { msg: "bad port" }
+                }
+                host = authority[..colon].clone()
+                port = std.u64.to_u16(parsed)
+            } else {
+                host = authority.clone()
+            }
+        } else {
+            host = authority.clone()
+        }
+    }
+    if host.is_empty() {
+        fail UrlError { msg: "missing host" }
+    }
+    ParsedUrl { host, port, path }
+}
+
+/// The exact bytes of the GET request the widget sends to an agent.
+pub fn request(url: ParsedUrl, token: str, version: str) -> str {
+    let host_header = if url.port == 80 {
+        url.host.clone()
+    } else {
+        let h = url.host.clone()
+        let p = url.port
+        "$h:$p"
+    }
+    let req = "GET ${url.path} HTTP/1.1\r\nHost: $host_header\r\nUser-Agent: devmon-widget/$version\r\nAccept: application/json\r\nConnection: close\r\n"
+    if !token.is_empty() {
+        req.push("Authorization: Bearer $token\r\n")
+    }
+    req.push("\r\n")
+    req
+}
+
+/// Index just past the blank line that ends the headers.
+pub fn header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 {
+        return .None
+    }
+    for i in 0..(buf.len() - 3) {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+priv fn fold(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+/// ASCII case-insensitive comparison, for header names and values.
+pub fn eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if fold(a.byte(i)) != fold(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn content_length(head: str) -> Option<u64> {
+    let prefix = "content-length:"
+    for line in head.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() > prefix.len() && eq_ignore_case(trimmed[..prefix.len()], prefix) {
+            let rest = trimmed[prefix.len()..].trim()
+            return try { .Some(std.num.parse_u64(rest)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        }
+    }
+    .None
+}
+
+priv fn parse_hex(s: str) -> u64 fails { Error } {
+    let text = s.trim()
+    if text.is_empty() {
+        fail Error { msg: "bad chunk size" }
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10
+        } else {
+            fail Error { msg: "bad chunk size" }
+        }
+        value = value * 16 + digit
+    }
+    value
+}
+
+pub fn decode_chunked(body: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < body.len() {
+        let line_end = body.len()
+        for j in i..(body.len() - 1) {
+            if body[j] == '\r' && body[j + 1] == '\n' {
+                line_end = j
+                break
+            }
+        }
+        if line_end == body.len() {
+            fail Error { msg: "bad chunk" }
+        }
+        let size_text = std.bytes.to_str(body[i..line_end]) ?? ""
+        let size = parse_hex(size_text)?
+        i = line_end + 2
+        if size == 0 {
+            break
+        }
+        if i + size > body.len() {
+            fail Error { msg: "truncated chunk" }
+        }
+        out.push_bytes(body[i..(i + size)])
+        i += size + 2
+    }
+    out
+}
+
+/// Split a complete HTTP/1.1 response into its status line and body.
+pub fn parse_response(raw: [u8]) -> Response fails { Error } {
+    let end = header_end(raw) ?? fail Error { msg: "malformed response" }
+    let head = std.bytes.to_str(raw[..end]) ?? ""
+    let body_bytes = raw[end..]
+    let status = head.lines().get(0) ?? ""
+    if !status.contains(" 200 ") {
+        let msg = (std.bytes.to_str(body_bytes) ?? "").trim()
+        if msg.is_empty() {
+            fail Error { msg: "device answered: $status" }
+        } else {
+            fail Error { msg: msg.clone() }
+        }
+    }
+    let chunked = false
+    for line in head.lines() {
+        if eq_ignore_case(line.trim(), "transfer-encoding: chunked") {
+            chunked = true
+        }
+    }
+    let body = if chunked {
+        let decoded = decode_chunked(body_bytes)?
+        std.bytes.to_str(decoded) ?? ""
+    } else {
+        std.bytes.to_str(body_bytes) ?? ""
+    }
+    Response { status: status.clone(), body }
+}

@@ -1,0 +1,97 @@
+namespace devmon.power
+
+/// Rough wall-power estimate, same idea as the original: measured where a
+/// sensor exists, estimated from load everywhere else.
+pub fn cpu_tdp(threads: u32, form: devmon.model.FormFactor) -> f32 {
+    match form {
+        .Laptop => {
+            if threads >= 20 {
+                55.0
+            } else if threads >= 12 {
+                45.0
+            } else {
+                28.0
+            }
+        }
+        .Server => {
+            if threads >= 64 {
+                280.0
+            } else if threads >= 32 {
+                180.0
+            } else {
+                120.0
+            }
+        }
+        .Desktop => {
+            if threads >= 32 {
+                180.0
+            } else if threads >= 24 {
+                125.0
+            } else if threads >= 12 {
+                95.0
+            } else {
+                65.0
+            }
+        }
+    }
+}
+
+priv fn round1(w: f32) -> f32 {
+    (w * 10.0).round() / 10.0
+}
+
+/// `cpu_measured` and `gpu_measured` are watts when a sensor reported them.
+pub fn estimate(
+    cpu_usage: Option<f32>,
+    cpu_measured: Option<f32>,
+    threads: u32,
+    form: devmon.model.FormFactor,
+    gpu_measured: Option<f32>,
+    disks: u64,
+) -> devmon.model.Power {
+    let tdp = cpu_tdp(threads, form)
+    let usage = std.num.clamp(cpu_usage ?? 0.0, 0.0, 100.0) / 100.0
+
+    let cpu: Option<f32> = match cpu_measured {
+        .Some(w) if w > 1.0 => .Some(w)
+        _ => {
+            // Idle floor plus load above it.
+            let idle = std.num.max(tdp * 0.18, 4.0)
+            .Some(idle + (tdp - idle) * usage)
+        }
+    }
+
+    let gpu: Option<f32> = match gpu_measured {
+        .Some(w) if w > 1.0 => .Some(w)
+        _ => .None
+    }
+
+    let platform: f32 = match form {
+        .Laptop => 8.0
+        .Server => 30.0
+        .Desktop => 22.0
+    }
+    let rest = platform + disks.to_f32() * 2.5
+    let raw = (cpu ?? 0.0) + (gpu ?? 0.0) + rest
+    // PSU losses: ~88% efficient at typical loads.
+    let total = raw / 0.88
+
+    let cpu_out: Option<f32> = match cpu {
+        .Some(w) => .Some(round1(w))
+        .None => .None
+    }
+    let measured = match cpu_measured {
+        .Some(_) => true
+        .None => match gpu_measured {
+            .Some(_) => true
+            .None => false
+        }
+    }
+    devmon.model.Power {
+        cpu: cpu_out
+        gpu
+        other: .Some(round1(rest))
+        total: .Some(round1(total))
+        measured
+    }
+}

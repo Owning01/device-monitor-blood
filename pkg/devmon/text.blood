@@ -1,0 +1,365 @@
+namespace devmon.text
+
+/// Interface language. Spanish is the default, like the original widget.
+@std.Json(rename_all: "lowercase")
+@derive(Copy, Eq, std.Show, std.Json)
+pub enum Language {
+    English
+    Spanish
+}
+
+pub fn Language.label(l: Language) -> str {
+    match l {
+        .English => "English"
+        .Spanish => "Español"
+    }
+}
+
+/// Translation of a fixed caption. The English text is the key: a missing
+/// translation falls back to English instead of showing an empty label.
+pub fn t(lang: Language, english: str) -> str {
+    if lang == .English {
+        return english.clone()
+    }
+    match english {
+        // ---- card ---------------------------------------------------------
+        "CPU" => "CPU"
+        "GPU" => "GPU"
+        "Memory" => "Memoria"
+        "Power" => "Consumo"
+        "Network" => "Red"
+        "Disk I/O" => "Disco"
+        "Battery" => "Batería"
+        "Charging" => "Carga"
+        "charging" => "cargando"
+        "charger off" => "carga cortada"
+        "full, charger off" => "llena, carga cortada"
+        "Free disk" => "Disco libre"
+        "Open ports" => "Puertos abiertos"
+        "Services" => "Servicios"
+        "Debian" => "Debian"
+        "This PC · local" => "Este equipo · local"
+        "No device" => "Sin equipo"
+        "This PC" => "Este equipo"
+        "Details" => "Detalles"
+        "offline" => "sin conexión"
+        "no sensor" => "sin sensor"
+        "no GPU" => "sin GPU"
+        "measuring…" => "midiendo…"
+        "testing…" => "probando…"
+        "not measured" => "sin medir"
+        "Speed" => "Velocidad"
+        "Processes…" => "Procesos…"
+        "Refresh now" => "Actualizar ahora"
+        "Open settings…" => "Abrir ajustes…"
+        "Edit device…" => "Editar equipo…"
+        "Remove device" => "Quitar equipo"
+        "Customize card…" => "Editar la tarjeta…"
+        "Test network speed" => "Medir velocidad de red"
+
+        // ---- details list -------------------------------------------------
+        "Status" => "Estado"
+        "Connection" => "Conexión"
+        "waiting for data" => "esperando datos"
+        "System" => "Sistema"
+        "Hostname" => "Nombre"
+        "OS" => "Sistema operativo"
+        "Uptime" => "Encendido"
+        "last 10 min" => "últimos 10 min"
+        "last 60 min" => "última hora"
+        "last 6 hours" => "últimas 6 h"
+        "up" => "encendido"
+        "Breakdown" => "Reparto"
+        "board" => "placa"
+        "Fans" => "Ventiladores"
+        "Fan" => "Ventilador"
+        "Drives" => "Discos"
+        "Download" => "Bajada"
+        "Upload" => "Subida"
+        "Temperature" => "Temperatura"
+        "Load" => "Carga"
+        "Clock" => "Reloj"
+        "Core clock" => "Reloj del núcleo"
+        "Threads" => "Hilos"
+        "Model" => "Modelo"
+        "Hot spot" => "Punto caliente"
+        "Die" => "Chip"
+        "Read" => "Lectura"
+        "Write" => "Escritura"
+        "Gaming PC (optional)" => "PC de juegos (opcional)"
+
+        // ---- processes ----------------------------------------------------
+        "Processes" => "Procesos"
+        "PROCESS" => "PROCESO"
+        "PEAK" => "PICO"
+        "Live usage on this device" => "Uso en vivo de este equipo"
+        "Order" => "Orden"
+        "Grouped" => "Agrupado"
+        "Each" => "Cada uno"
+        "Group processes with the same name" => "Juntar los procesos con el mismo nombre"
+        "The agent has not reported processes yet" => "El agente todavía no informó procesos"
+        "Search by name" => "Buscar por nombre"
+        "Clear" => "Limpiar"
+        "End task" => "Terminar tarea"
+        "Cancel" => "Cancelar"
+        "No process matches that name" => "Ningún proceso coincide con ese nombre"
+        "Right click a process to end it or open its folder" => "Clic derecho en un proceso para terminarlo o abrir su carpeta"
+        "Peak is the highest value since the agent started" => "Pico es el valor más alto desde que arrancó el agente"
+        "Open file location" => "Abrir ubicación"
+        "Windows keeps this one running" => "Windows mantiene este proceso vivo"
+        "Process ended" => "Proceso terminado"
+        "Access denied: try running the widget as administrator" => "Acceso denegado: probá ejecutar el widget como administrador"
+
+        // ---- layout editor ------------------------------------------------
+        "Layout" => "Diseño"
+        "Hide or rename anything on the card. Changes apply as you type." => "Ocultá o renombrá cualquier cosa de la tarjeta. Se aplica mientras escribís."
+        "Gauges" => "Medidores"
+        "Chart" => "Gráfico"
+        "Stats" => "Datos"
+        "CPU gauge" => "Medidor de CPU"
+        "GPU gauge" => "Medidor de GPU"
+        "Memory gauge" => "Medidor de memoria"
+        "CPU line" => "Línea de CPU"
+        "Power line" => "Línea de consumo"
+        "GPU line" => "Línea de GPU"
+        "VRAM line" => "Línea de VRAM"
+        "Network line" => "Línea de red"
+        "Disk line" => "Línea de disco"
+        "Restore" => "Restaurar"
+        "Done" => "Listo"
+
+        // ---- header -------------------------------------------------------
+        "Device Monitor" => "Device Monitor"
+        "Add device…" => "Agregar equipo…"
+        "Settings" => "Ajustes"
+        "Quit" => "Salir"
+        "Start local LLM" => "Encender LLM local"
+        "Stop local LLM" => "Apagar LLM local"
+        "Hide" => "Ocultar"
+        "Show Device Monitor" => "Mostrar Device Monitor"
+
+        // ---- settings -----------------------------------------------------
+        "Device Monitor for Windows and Linux" => "Device Monitor para Windows y Linux"
+        "Units" => "Unidades"
+        "Temperature scale" => "Escala de temperatura"
+        "Chart range" => "Rango del gráfico"
+        "History kept per device" => "Historial guardado por equipo"
+        "Refresh interval" => "Intervalo de refresco"
+        "Remote devices use this value" => "Los equipos remotos usan este valor"
+        "Always on top" => "Siempre visible"
+        "Keep the widget above other windows" => "Mantener el widget sobre las otras ventanas"
+        "Compact widget" => "Widget compacto"
+        "One card at a time" => "Una tarjeta a la vez"
+        "Card layout" => "Diseño de la tarjeta"
+        "Hide or rename anything on the card" => "Ocultar o renombrar cualquier cosa de la tarjeta"
+        "Customize…" => "Personalizar…"
+        "Language" => "Idioma"
+        "Interface language" => "Idioma de la interfaz"
+        "DEVICES" => "EQUIPOS"
+        "+ Add device" => "+ Agregar equipo"
+        "built in" => "incluido"
+        "Remove" => "Quitar"
+        "Edit" => "Editar"
+        "Add your VPS to watch it next to this PC. The agent is one static binary." => "Agregá tu VPS para verlo al lado de este equipo. El agente es un solo binario."
+
+        // ---- device form --------------------------------------------------
+        "Add device" => "Agregar equipo"
+        "Edit device" => "Editar equipo"
+        "Name" => "Nombre"
+        "Address" => "Dirección"
+        "Port" => "Puerto"
+        "Host" => "Equipo"
+        "Command" => "Comando"
+        "Token" => "Token"
+        "SSH" => "SSH"
+        "Agent (HTTP)" => "Agente (HTTP)"
+        "Test connection" => "Probar conexión"
+        "Copy command" => "Copiar comando"
+        "Save" => "Guardar"
+        "Add" => "Agregar"
+        "VRAM" => "VRAM"
+        "ON THE REMOTE MACHINE" => "EN LA MÁQUINA REMOTA"
+        "Run it on the VPS, then keep port 7779 private." => "Ejecutalo en el VPS y dejá el puerto 7779 privado."
+        "The binary must be in PATH (or use an absolute path)." => "El binario tiene que estar en el PATH (o usá una ruta absoluta)."
+        "Plain HTTP only: put it behind Tailscale or an SSH tunnel. The token is stored in config.json on this PC." => "Solo HTTP simple: usalo detrás de Tailscale o de un túnel SSH. El token se guarda en config.json en este equipo."
+        "This PC is always available" => "Este equipo siempre está disponible"
+        "Watch a machine over your LAN, Tailscale or SSH." => "Mirá una máquina por tu red local, Tailscale o SSH."
+        "The address must start with http://" => "La dirección tiene que empezar con http://"
+        "The SSH port must be a number" => "El puerto SSH tiene que ser un número"
+        "Enter the host as user@server" => "Escribí el equipo como usuario@servidor"
+        "the same token the agent uses" => "el mismo token que usa el agente"
+        "This PC is built in" => "Este equipo viene incluido"
+        "bad response" => "respuesta inválida"
+        "cannot run ssh" => "no pude ejecutar ssh"
+        "cannot read ssh output" => "no pude leer la salida de ssh"
+        "ssh failed" => "ssh falló"
+        "ssh did not answer in time" => "ssh no respondió a tiempo"
+        "the agent did not return JSON" => "el agente no devolvió JSON"
+        "the agent returned a truncated response" => "el agente devolvió una respuesta cortada"
+        "The test stopped unexpectedly" => "La prueba se cortó inesperadamente"
+
+        // ---- status lines -------------------------------------------------
+        "waiting for the next sample…" => "esperando la próxima muestra…"
+        "never connected" => "nunca se conectó"
+        "a minute ago" => "hace un minuto"
+        "just now" => "recién"
+
+        _ => english.clone()
+    }
+}
+
+// ---- sentences built at runtime -------------------------------------------
+
+pub fn devices_online(lang: Language, online: u64, total: u64) -> str {
+    if lang == .Spanish {
+        "$online de $total equipos en línea"
+    } else {
+        "$online of $total devices online"
+    }
+}
+
+pub fn processes_count(lang: Language, total: u64) -> str {
+    if lang == .Spanish {
+        "$total procesos"
+    } else {
+        "$total processes"
+    }
+}
+
+pub fn processes_matching(lang: Language, shown: u64, total: u64) -> str {
+    if lang == .Spanish {
+        "$shown de $total"
+    } else {
+        "$shown of $total"
+    }
+}
+
+pub fn end_task_question(lang: Language, name: str, count: u64) -> str {
+    if lang == .Spanish {
+        let plural = if count == 1 { "proceso" } else { "procesos" }
+        "¿Terminar $name ($count $plural)?"
+    } else {
+        let plural = if count == 1 { "process" } else { "processes" }
+        "End $name ($count $plural)?"
+    }
+}
+
+pub fn ended(lang: Language, count: u64) -> str {
+    if lang == .Spanish {
+        if count == 1 {
+            "Proceso terminado"
+        } else {
+            "$count procesos terminados"
+        }
+    } else if count == 1 {
+        "Process ended"
+    } else {
+        "$count processes ended"
+    }
+}
+
+pub fn some_failed(lang: Language, failed: u64, total: u64) -> str {
+    if lang == .Spanish {
+        "$failed de $total no se pudieron terminar (acceso denegado)"
+    } else {
+        "$failed of $total could not be ended (access denied)"
+    }
+}
+
+pub fn last_seen(lang: Language, ago: str) -> str {
+    if lang == .Spanish {
+        "visto $ago"
+    } else {
+        "last seen $ago"
+    }
+}
+
+pub fn offline_reason(lang: Language, reason: str) -> str {
+    if lang == .Spanish {
+        "sin conexión · $reason"
+    } else {
+        "offline · $reason"
+    }
+}
+
+pub fn ago_seconds(lang: Language, secs: u64) -> str {
+    if lang == .Spanish {
+        "hace ${secs}s"
+    } else {
+        "${secs}s ago"
+    }
+}
+
+pub fn ago_minutes(lang: Language, minutes: u64) -> str {
+    if lang == .Spanish {
+        "hace ${minutes}m"
+    } else {
+        "${minutes}m ago"
+    }
+}
+
+pub fn ago_hours(lang: Language, hours: u64) -> str {
+    if lang == .Spanish {
+        "hace ${hours}h"
+    } else {
+        "${hours}h ago"
+    }
+}
+
+pub fn ago_days(lang: Language, days: u64) -> str {
+    if lang == .Spanish {
+        "hace ${days}d"
+    } else {
+        "${days}d ago"
+    }
+}
+
+/// The built-in local device is stored as "This PC". The name is translated
+/// unless the user renamed the device.
+pub fn device_name(lang: Language, name: str) -> str {
+    if name == "This PC" {
+        t(lang, "This PC")
+    } else {
+        name.clone()
+    }
+}
+
+/// Subtitle of a device reached through its agent.
+pub fn source_agent(lang: Language, url: str) -> str {
+    if lang == .Spanish {
+        "Agente · $url"
+    } else {
+        "Agent · $url"
+    }
+}
+
+/// Result of "Test connection".
+pub fn connected(lang: Language, hostname: str, os: str) -> str {
+    if lang == .Spanish {
+        "Conectado: $hostname · $os"
+    } else {
+        "Connected: $hostname · $os"
+    }
+}
+
+/// The speed test builds its errors in the core crate, which has no language.
+/// The wording is fixed, so the prefix is translated here.
+pub fn speed_error(lang: Language, raw: str) -> str {
+    if lang == .English {
+        return raw.clone()
+    }
+    for pair in [
+        ("download failed: ", "falló la bajada: "),
+        ("download interrupted: ", "bajada cortada: "),
+        ("upload failed: ", "falló la subida: "),
+    ] {
+        if raw.starts_with(pair.0) {
+            let rest = raw[pair.0.len()..]
+            return "${pair.1}$rest"
+        }
+    }
+    if raw == "the endpoint sent no data" {
+        return "el servidor no mandó datos"
+    }
+    raw.clone()
+}

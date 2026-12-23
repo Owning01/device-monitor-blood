@@ -1,0 +1,40 @@
+namespace devmon.format
+
+test "bytes_uses_one_unit" {
+    assert pair_bytes(27_600_000_000, 60_000_000_000) == "27.6 / 60 GB"
+    assert bytes(2_000_000_000_000) == "2 TB"
+    assert bytes(1_000_000_000) == "1 GB"
+}
+
+test "uptime_is_compact" {
+    assert uptime(12 * 86400) == "12d 0h"
+    assert uptime(5 * 3600 + 12 * 60) == "5h 12m"
+    assert uptime(41 * 60) == "41m"
+}
+
+test "rates" {
+    assert rate(1_500_000.0) == "1.5 MB/s"
+    assert rate(53_000.0) == "53 KB/s"
+    assert rate(0.0) == "0 B/s"
+}
+
+test "temps" {
+    assert temp(59.4, .Celsius) == "59°C"
+    assert temp(60.0, .Fahrenheit) == "140°F"
+}
+
+test "watts_pct_and_clock" {
+    assert watts(78.4) == "78 W"
+    assert watts(8.25) == "8.3 W"
+    assert watts(1250.0) == "1.3 kW"
+    assert pct(47.5) == "48%"
+    assert pct(140.0) == "100%"
+    assert mhz(1485.0) == "1.49 GHz"
+    assert mhz(850.0) == "850 MHz"
+}
+
+test "fixed_keeps_digits" {
+    assert fixed(1.5, 2) == "1.50"
+    assert fixed(59.4, 0) == "59"
+    assert fixed(-2.25, 1) == "-2.3"
+}
