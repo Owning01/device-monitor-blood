@@ -116,12 +116,12 @@ int dm_win_os_name(uint8_t *out, uint64_t cap) {
     const wchar_t *sub = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
     char product[256];
     char build[64];
-    char disp[64];
     dm_reg_str(sub, L"ProductName", product, sizeof(product));
     dm_reg_str(sub, L"CurrentBuildNumber", build, sizeof(build));
-    dm_reg_str(sub, L"DisplayVersion", disp, sizeof(disp));
     char name[320];
     int b = atoi(build);
+    // Same string sysinfo's long_os_version gives on Windows: the product name,
+    // promoted to Windows 11 on builds 22000+, with no release suffix.
     if (b >= 22000) {
         const char *p = strstr(product, "Windows 10");
         if (p) snprintf(name, sizeof(name), "%.*sWindows 11%s", (int)(p - product), product, p + 10);
@@ -129,8 +129,7 @@ int dm_win_os_name(uint8_t *out, uint64_t cap) {
     } else {
         snprintf(name, sizeof(name), "%s", product);
     }
-    if (disp[0]) snprintf((char *)out, (size_t)cap, "%s %s", name, disp);
-    else snprintf((char *)out, (size_t)cap, "%s", name);
+    snprintf((char *)out, (size_t)cap, "%s", name);
     return (int)strlen((char *)out);
 }
 

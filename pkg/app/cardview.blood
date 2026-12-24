@@ -97,8 +97,10 @@ pub fn draw(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State, ix: u64, cx: f3
     let op = if info.online { 1.0 } else { 0.58 }
     let stack_st = v.style(ui.Style.plain().with_opacity(op))
     let pad = ui.Insets { left: cx, top: cy, right: 0.0, bottom: 0.0 }
-    v.stack("card", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: info.height }, pad, style: stack_st }, { mut v =>
-        content(mut v, s, ix, info)
+    v.col("card-${ix}", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.stack("card-s", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: info.height }, style: stack_st }, { mut v =>
+            content(mut v, s, ix, info)
+        })
     })
 }
 

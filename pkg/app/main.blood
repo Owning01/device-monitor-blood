@@ -189,6 +189,17 @@ priv fn sample_all(mut s: State) needs { std.sys.Fs, std.sys.Process, std.sys.Cl
     }
 }
 
+/// Reads the local counters once so the next sample has real CPU deltas,
+/// without recording a history sample (the original's `warm_up`).
+priv fn prime_local(mut s: State) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, devmon.win.WinMetrics } {
+    for i in 0..s.devices.len() {
+        let d = s.devices[i]
+        if d.source.enabled && d.source.is_local() {
+            let _ = s.collector.sample(clock_ms(s))
+        }
+    }
+}
+
 priv fn save_cfg(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     s.cfg.window = .Some(devmon.config.WindowState { x: s.win_x, y: s.win_y, width: s.win_w, height: s.win_h })
     devmon.config.save(s.cfg)
@@ -1413,9 +1424,10 @@ pub fn main() -> u8 {
                 }
             }
         }
-        // First sample primes the counters; the second one has real deltas.
-        sample_all(mut state)
-        std.sys.Clock.sleep(std.time.nanos(200_000_000))
+        // Warm-up like the original: prime the counters, then take the first
+        // sample once the counters moved, so its CPU value is real.
+        prime_local(mut state)
+        std.sys.Clock.sleep(std.time.nanos(350_000_000))
         sample_all(mut state)
         net_sync(mut state)
         net_begin_due(mut state)
