@@ -1,0 +1,567 @@
+namespace devmon.app.cardview
+
+// The device card, laid out with the same numbers as the original egui
+// widget (card.rs): header, three 270° gauges with their hints, legend and
+// sparkline, two-column stat grid, the Details disclosure and its rows.
+
+pub const PAD_X: f32 = 18.0
+pub const PAD_TOP: f32 = 15.0
+pub const PAD_BOTTOM: f32 = 13.0
+pub const HEADER_H: f32 = 38.0
+pub const GAP: f32 = 12.0
+pub const CARD_RADIUS: f32 = 14.0
+
+pub struct CardInfo {
+    pub online: bool
+    pub width: f32
+    pub height: f32
+    pub stats: Vec<devmon.card.StatRow>
+    pub gauge_size: f32
+    pub gauge_h: f32
+    pub show_gauges: bool
+    pub show_chart: bool
+    pub show_details: bool
+    pub stats_h: f32
+    pub details: Vec<devmon.card.DetailItem>
+    pub detail_h: f32
+}
+
+pub fn gauge_size(width: f32) -> f32 {
+    std.num.clamp((width - PAD_X * 2.0 - 16.0) / 3.0, 58.0, 96.0)
+}
+
+/// Everything the card needs to know about itself before it draws.
+pub fn measure(s: devmon.app.State, ix: u64, width: f32) -> CardInfo {
+    let dev = s.devices[ix]
+    let lang = s.cfg.language
+    let units = s.cfg.units
+    let layout = s.cfg.layout
+    let compact = s.cfg.compact
+    let online = dev.online && !dev.is_stale(s.cfg.poll_secs, s.now_ms)
+    let is_local = dev.source.is_local()
+    let speed_running = s.speed_running && is_local
+    let speed_text: Option<str> = if is_local { s.speed_text.clone() } else { .None }
+    let stats = devmon.card.stats(dev, compact, speed_running, speed_text, lang, units, layout)
+    let details: Vec<devmon.card.DetailItem> = if dev.details_open {
+        devmon.card.details(dev, speed_running, speed_text, s.speed_error.clone(), lang, units)
+    } else {
+        []
+    }
+    let show_gauges = layout.shows("gauges.cpu") || layout.shows("gauges.gpu") || layout.shows("gauges.mem")
+    let show_chart = layout.shows("chart")
+    let show_details = layout.shows("details")
+    let gs = gauge_size(width)
+    let gauge_h = if show_gauges { gs * 0.98 + 4.0 + 20.0 } else { 0.0 }
+    let chart_h = if show_chart { 64.0 } else { 0.0 }
+    let legend_h = if show_chart { 20.0 } else { 0.0 }
+    let rows = (stats.len() + 1) / 2
+    let stats_h = if rows == 0 { 0.0 } else { rows.to_f32() * 34.0 + (rows - 1).to_f32() * 9.0 }
+    let summary_h = if show_details { 28.0 } else { 0.0 }
+    let detail_h = devmon.card.details_height(details)
+    let open = dev.details_open
+    let height = PAD_TOP + HEADER_H + GAP + gauge_h + GAP + legend_h + chart_h + GAP + stats_h + GAP + summary_h + PAD_BOTTOM
+    if open {
+        height += 6.0 + detail_h
+    }
+    CardInfo {
+        online, width, height, stats, gauge_size: gs, gauge_h, show_gauges, show_chart, show_details, stats_h, details, detail_h
+    }
+}
+
+/// Height the card will take at `width`, for the window's column layout.
+pub fn height(s: devmon.app.State, ix: u64, width: f32) -> f32 {
+    measure(s, ix, width).height
+}
+
+/// Card-relative top-left corner of the ⋯ button, where its menu anchors.
+pub fn menu_anchor(width: f32) -> (f32, f32) {
+    (width - 42.0, 13.0)
+}
+
+/// Card-relative rect of the range chip in the legend row.
+pub fn range_rect(s: devmon.app.State, ix: u64, width: f32) -> (f32, f32, f32, f32) {
+    let info = measure(s, ix, width)
+    let lang = s.cfg.language
+    let legend = devmon.text.t(lang, s.cfg.range.legend())
+    let rw = legend.len().to_f32() * 5.6 + 8.0
+    let chip_w = rw + 24.0
+    let y = PAD_TOP + HEADER_H + GAP
+    if info.show_gauges {
+        y += info.gauge_h + GAP
+    }
+    (width - PAD_X - chip_w, y, chip_w, 20.0)
+}
+
+pub fn draw(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State, ix: u64, cx: f32, cy: f32, width: f32) {
+    let info = measure(s, ix, width)
+    let op = if info.online { 1.0 } else { 0.58 }
+    let stack_st = v.style(ui.Style.plain().with_opacity(op))
+    let pad = ui.Insets { left: cx, top: cy, right: 0.0, bottom: 0.0 }
+    v.stack("card", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: info.height }, pad, style: stack_st }, { mut v =>
+        content(mut v, s, ix, info)
+    })
+}
+
+priv fn content(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State, ix: u64, info: CardInfo) {
+    let dev = s.devices[ix]
+    let lang = s.cfg.language
+    let units = s.cfg.units
+    let layout = s.cfg.layout
+    let online = info.online
+    let width = info.width
+    let inner_x = PAD_X
+    let inner_w = width - PAD_X * 2.0
+    let inner_right = inner_x + inner_w
+
+    // ---- background ------------------------------------------------------
+    let bgst = v.style(ui.Style.plain().with_bg(devmon.app.theme.surface1()).with_radius(CARD_RADIUS).with_border(1.0, devmon.app.theme.border()))
+    devmon.app.uix.rect_at(mut v, "bg", 0.0, 0.0, width, info.height, bgst)
+
+    // ---- header ----------------------------------------------------------
+    let header_x = inner_x
+    let header_y = PAD_TOP
+    let list_x = inner_right - 24.0 - 24.0 - 2.0
+    let menu_x = inner_right - 24.0
+    let btn_y = header_y - 2.0
+    let text_right = list_x - 8.0
+    let max_text_w = (text_right - header_x - 16.0).max(20.0)
+    let dot_color = if online { devmon.app.theme.good() } else { devmon.app.theme.muted() }
+    let glow = devmon.app.theme.good().with_alpha(0.18)
+    devmon.app.uix.canvas_at(mut v, "hdr-dot", 8.0, 9.0, 28.0, 28.0, |mut c| {
+        if online {
+            devmon.app.paint.disc(mut c, 14.0, 15.0, 7.0, glow)
+        }
+        devmon.app.paint.disc(mut c, 14.0, 15.0, 4.0, dot_color)
+    })
+    let device_name = devmon.text.device_name(lang, dev.display_name())
+    let name = devmon.app.uix.fit(mut v, device_name, 15.0, ui.FACE_SEMIBOLD, max_text_w)
+    let name_style = v.style(devmon.app.theme.semi_style(15.0, devmon.app.theme.text()))
+    devmon.app.uix.text_at(mut v, "name", header_x + 16.0, header_y, name, name_style)
+    let sub_full = dev.subtitle(s.cfg.poll_secs, s.now_ms, lang)
+    let sub = devmon.app.uix.fit(mut v, sub_full, 11.5, ui.FACE_REGULAR, max_text_w)
+    let sub_style = v.style(devmon.app.theme.text_style(11.5, devmon.app.theme.muted()))
+    devmon.app.uix.text_at(mut v, "sub", header_x + 16.0, header_y + 20.0, sub, sub_style)
+
+    // Processes and ⋯ buttons (quiet, hover highlights).
+    let btn_style = v.style(ui.Style.plain().with_radius(6.0).with_hover_bg(devmon.app.theme.hover()))
+    devmon.app.uix.box_at(mut v, "list-btn", list_x, btn_y, 24.0, 24.0, btn_style, |mut _v| ())
+    v.on_click(devmon.app.Msg.OpenProcesses { ix })
+    let list_hot = v.is_hovered(v.last_id())
+    let list_ink = if list_hot { devmon.app.theme.text() } else { devmon.app.theme.muted() }
+    devmon.app.uix.icon_at(mut v, "list-ic", list_x + 6.0, btn_y + 6.0, 12.0, .List, list_ink, 1.5)
+    devmon.app.uix.box_at(mut v, "menu-btn", menu_x, btn_y, 24.0, 24.0, btn_style, |mut _v| ())
+    v.on_click(devmon.app.Msg.OpenMenu { ix })
+    let menu_hot = v.is_hovered(v.last_id())
+    let menu_ink = if menu_hot { devmon.app.theme.text() } else { devmon.app.theme.muted() }
+    devmon.app.uix.icon_at(mut v, "menu-ic", menu_x + 6.0, btn_y + 6.0, 12.0, .Dots, menu_ink, 1.5)
+
+    // ---- gauges ----------------------------------------------------------
+    let y = header_y + HEADER_H + GAP
+    let snap: Option<devmon.model.Snapshot> = dev.snapshot.clone()
+    let has_snap = snap is .Some(_)
+    let cpu_usage: Option<f32> = match snap.clone() {
+        .Some(s2) => s2.cpu.usage
+        .None => .None
+    }
+    let cpu_temp: Option<f32> = match snap.clone() {
+        .Some(s2) => s2.cpu.temp
+        .None => .None
+    }
+    let mem_total: u64 = match snap.clone() {
+        .Some(s2) => s2.memory.total
+        .None => 0
+    }
+    let mem_pct: Option<f32> = match snap.clone() {
+        .Some(s2) => {
+            if s2.memory.total == 0 { .None } else { .Some(s2.mem_percent()) }
+        }
+        .None => .None
+    }
+    let mem_pair: str = match snap.clone() {
+        .Some(s2) => devmon.format.pair_bytes(s2.memory.used, s2.memory.total)
+        .None => "—"
+    }
+    let has_gpu = false
+    let gpu_val: Option<f32> = .None
+    let gpu_temp: Option<f32> = .None
+    let gpu_suffix: Option<str> = .None
+    match snap.clone() {
+        .Some(s2) => {
+            match s2.primary_gpu() {
+                .Some(g) => {
+                    has_gpu = true
+                    gpu_val = if online { g.usage } else { .Some(0.0) }
+                    gpu_temp = g.temp
+                    gpu_suffix = gpu_temp_label(g)
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    if info.show_gauges {
+        let gs = info.gauge_size
+        let gauges_y = y
+        let cpu_val: Option<f32> = if online { cpu_usage } else if has_snap { .Some(0.0) } else { .None }
+        let mem_val: Option<f32> = if mem_total == 0 { .None } else if online { mem_pct } else { .Some(0.0) }
+        // Only gauges the layout keeps take a slot.
+        let keys: Vec<str> = []
+        let labels: Vec<str> = []
+        let values: Vec<Option<f32>> = []
+        let colors: Vec<ui.Color> = []
+        if layout.shows("gauges.cpu") {
+            keys.push("gauges.cpu")
+            labels.push(layout.label("gauges.cpu", devmon.text.t(lang, "CPU")))
+            values.push(cpu_val)
+            colors.push(devmon.app.theme.cpu())
+        }
+        if layout.shows("gauges.gpu") {
+            keys.push("gauges.gpu")
+            labels.push(layout.label("gauges.gpu", devmon.text.t(lang, "GPU")))
+            values.push(gpu_val)
+            colors.push(devmon.app.theme.gpu())
+        }
+        if layout.shows("gauges.mem") {
+            keys.push("gauges.mem")
+            labels.push(layout.label("gauges.mem", devmon.text.t(lang, "Memory")))
+            values.push(mem_val)
+            colors.push(devmon.app.theme.mem())
+        }
+        let count = if keys.len() == 0 { 1 } else { keys.len() }
+        let cell_w = (inner_w - 8.0 * (count - 1).to_f32()) / count.to_f32()
+        let sub_y = gauges_y + gs * 0.98 + 4.0
+        let mem_text = if mem_pair == "—" { "—" } else { mem_pair.clone() }
+        for i in 0..keys.len() {
+            let center = inner_x + (cell_w + 8.0) * i.to_f32() + cell_w * 0.5
+            let gx = center - gs * 0.5
+            let box_h = gs * 0.98
+            let size = box_h
+            let value = values[i]
+            let color = colors[i]
+            let key = keys[i]
+            let c_center = center
+            devmon.app.uix.canvas_at(mut v, "gauge-$i", gx, gauges_y, gs, box_h, |mut c| {
+                devmon.app.paint.ring(mut c, gs, box_h, value, color, devmon.app.theme.grid())
+            })
+            // Value text, centered in the ring.
+            let value_text = match value {
+                .Some(v2) => {
+                    let clamped = std.num.clamp(v2, 0.0, 100.0)
+                    "${devmon.format.fixed(clamped.to_f64(), 0)}%"
+                }
+                .None => "—"
+            }
+            let vfs = std.f32.max(size * 0.255, 16.0)
+            let cy_val = gauges_y + size * 0.5 + size * 0.045
+            devmon.app.uix.text_center_at(mut v, "gauge-val-$i", center, cy_val, gs + 8.0, value_text, vfs, ui.FACE_SEMIBOLD, devmon.app.theme.text())
+            // Caption, bottom-aligned in the gauge box.
+            let lfs = std.f32.max(size * 0.115, 8.5)
+            let label_text = devmon.app.theme.tracked(labels[i])
+            let lh = devmon.app.uix.line_h(lfs)
+            let cy_lab = gauges_y + size * 0.965 - lh * 0.5
+            devmon.app.uix.text_center_at(mut v, "gauge-lab-$i", center, cy_lab, gs + 12.0, label_text, lfs, ui.FACE_REGULAR, devmon.app.theme.muted())
+            // Hint under the gauge: temperature pill or text.
+            if key == "gauges.cpu" {
+                if !online {
+                    devmon.app.uix.text_center_at(mut v, "hint-$i", center, sub_y + 9.0, gs + 20.0, devmon.text.t(lang, "offline"), 10.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+                } else {
+                    match cpu_temp {
+                        .Some(tv) => temp_pill(mut v, "pill-$i", center, sub_y, devmon.format.temp(tv, units), devmon.app.theme.temp_color(tv), devmon.app.theme.temp_word(tv))
+                        .None => devmon.app.uix.text_center_at(mut v, "hint-$i", center, sub_y + 9.0, gs + 20.0, devmon.text.t(lang, "no sensor"), 10.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+                    }
+                }
+            } else if key == "gauges.gpu" {
+                if !has_gpu {
+                    devmon.app.uix.text_center_at(mut v, "hint-$i", center, sub_y + 9.0, gs + 20.0, devmon.text.t(lang, "no GPU"), 10.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+                } else if !online {
+                    devmon.app.uix.text_center_at(mut v, "hint-$i", center, sub_y + 9.0, gs + 20.0, devmon.text.t(lang, "offline"), 10.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+                } else {
+                    match gpu_temp {
+                        .Some(tv) => temp_pill_opt(mut v, "pill-$i", center, sub_y, devmon.format.temp(tv, units), devmon.app.theme.temp_color(tv), gpu_suffix.clone()),
+                        .None => devmon.app.uix.text_center_at(mut v, "hint-$i", center, sub_y + 9.0, gs + 20.0, devmon.text.t(lang, "no sensor"), 10.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+                    }
+                }
+            } else {
+                devmon.app.uix.text_center_at(mut v, "mem-$i", center, sub_y + 9.0, gs + 20.0, mem_text, 10.5, ui.FACE_REGULAR, devmon.app.theme.text2())
+            }
+        }
+        y = gauges_y + info.gauge_h + GAP
+    }
+
+    // ---- legend + chart --------------------------------------------------
+    let legend_h = if info.show_chart { 20.0 } else { 0.0 }
+    let chart_h = if info.show_chart { 64.0 } else { 0.0 }
+    let legend_y = y
+    let chart_y = legend_y + legend_h
+    if info.show_chart {
+        let ly = legend_y + legend_h * 0.5
+        let lx = inner_x
+        if layout.shows("gauges.cpu") {
+            lx = legend_item(mut v, "lg-cpu", lx, ly, devmon.app.theme.cpu(), layout.label("gauges.cpu", devmon.text.t(lang, "CPU")))
+        }
+        if layout.shows("gauges.gpu") {
+            lx = legend_item(mut v, "lg-gpu", lx, ly, devmon.app.theme.gpu(), layout.label("gauges.gpu", devmon.text.t(lang, "GPU")))
+        }
+        if layout.shows("gauges.mem") {
+            lx = legend_item(mut v, "lg-mem", lx, ly, devmon.app.theme.mem(), layout.label("gauges.mem", devmon.text.t(lang, "Memory")))
+        }
+        let _ = lx
+        // Range chip at the right end of the legend.
+        let range_text = devmon.text.t(lang, s.cfg.range.legend())
+        let rw = v.measure_text(range_text, ui.Font.sized(11.0, ui.FACE_REGULAR))
+        let chip_w = rw + 24.0
+        let chip_x = inner_right - chip_w
+        let chip_style = v.style(ui.Style.plain().with_radius(6.0).with_hover_bg(devmon.app.theme.surface2()))
+        devmon.app.uix.box_at(mut v, "range-chip", chip_x, legend_y, chip_w, legend_h, chip_style, |mut _v| ())
+        v.on_click(devmon.app.Msg.OpenRangeMenu { ix })
+        devmon.app.uix.text_left_center(mut v, "range-text", chip_x + 7.0, ly, rw + 2.0, range_text, 11.0, ui.FACE_REGULAR, devmon.app.theme.muted())
+        devmon.app.uix.icon_at(mut v, "range-ic", chip_x + chip_w - 8.0 - 4.5, ly - 4.5, 9.0, .ChevronDown, devmon.app.theme.muted(), 1.3)
+        // Sparkline (with the hover crosshair and tooltip of the original).
+        let history = dev.history.clone()
+        let span = s.cfg.range.seconds().to_f64()
+        let now_ms = s.now_ms
+        let poll_secs = s.cfg.poll_secs
+        let hovering = s.chart_hover_ix == ix.to_i64()
+        let hover: Option<devmon.app.paint.ChartHover> = if hovering {
+            devmon.app.paint.chart_pick(inner_w, chart_h, history.clone(), span, now_ms, s.chart_hx, s.chart_hy)
+        } else {
+            .None
+        }
+        let hover_ink = ui.Color.srgb(0x61, 0x61, 0x5b, 1.0)
+        devmon.app.uix.chart_at(mut v, "chart", inner_x, chart_y, inner_w, chart_h, |mut c| {
+            devmon.app.paint.chart(mut c, inner_w, chart_h, history, span, now_ms, poll_secs, devmon.app.theme.cpu(), devmon.app.theme.gpu(), devmon.app.theme.mem(), devmon.app.theme.grid(), devmon.app.theme.axis(), hover, hover_ink)
+        }, |move e| {
+            match e.kind {
+                .Move => .Send(devmon.app.Msg.ChartHover { ix, x: e.x, y: e.y }),
+                .Leave => .Send(devmon.app.Msg.ChartLeave { ix }),
+                _ => .Pass
+            }
+        })
+        // 0 / 50 / 100% grid labels.
+        let ch = chart_h - 12.0
+        let gy0 = chart_y + 6.0 + ch
+        let gy5 = chart_y + 6.0 + ch * 0.5
+        let gy1 = chart_y + 6.0
+        devmon.app.uix.text_right_center(mut v, "yl-0", inner_x + 24.0, gy0, 24.0, "0%", 9.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+        devmon.app.uix.text_right_center(mut v, "yl-50", inner_x + 24.0, gy5, 24.0, "50%", 9.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+        devmon.app.uix.text_right_center(mut v, "yl-100", inner_x + 24.0, gy1, 24.0, "100%", 9.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+        match hover {
+            .Some(hv) => {
+                if hv.valid {
+                    let l1 = ""
+                    let any = false
+                    match hv.cpu {
+                        .Some(v2) => {
+                            l1.push("CPU ${devmon.format.fixed(v2.to_f64(), 0)}%")
+                            any = true
+                        }
+                        .None => ()
+                    }
+                    match hv.gpu {
+                        .Some(v2) => {
+                            if any { l1.push("   ") }
+                            l1.push("GPU ${devmon.format.fixed(v2.to_f64(), 0)}%")
+                            any = true
+                        }
+                        .None => ()
+                    }
+                    match hv.mem {
+                        .Some(v2) => {
+                            if any { l1.push("   ") }
+                            l1.push("MEM ${devmon.format.fixed(v2.to_f64(), 0)}%")
+                        }
+                        .None => ()
+                    }
+                    let secs = if now_ms > hv.at { (now_ms - hv.at) / 1000u64 } else { 0u64 }
+                    let age = devmon.state.ago_text(lang, secs)
+                    let w1 = v.measure_text(l1, ui.Font.sized(10.5, ui.FACE_REGULAR))
+                    let w2 = v.measure_text(age, ui.Font.sized(10.0, ui.FACE_REGULAR))
+                    let tw = (if w1 > w2 { w1 } else { w2 }) + 18.0
+                    let th = 36.0
+                    let lo = inner_x + 2.0
+                    let hi = inner_x + inner_w - tw - 2.0
+                    let want = inner_x + hv.px - tw * 0.5
+                    let left = if hi < lo { lo } else { std.num.clamp(want, lo, hi) }
+                    let top = chart_y - th - 2.0
+                    let sh_st = v.style(ui.Style.plain().with_bg(ui.Color.srgb(0, 0, 0, 0.35)).with_radius(8.0))
+                    devmon.app.uix.box_at(mut v, "tip-sh", left, top + 2.0, tw, th, sh_st, |mut _v| ())
+                    let tip_st = v.style(ui.Style.plain().with_bg(ui.Color.srgb(0x0b, 0x0b, 0x0b, 1.0)).with_radius(8.0).with_border(1.0, devmon.app.theme.border()))
+                    devmon.app.uix.box_at(mut v, "tip-bg", left, top, tw, th, tip_st, |mut _v| ())
+                    let st1 = v.style(devmon.app.theme.text_style(10.5, devmon.app.theme.text()))
+                    devmon.app.uix.text_at(mut v, "tip-l1", left + 9.0, top + 9.0, l1, st1)
+                    let st2 = v.style(devmon.app.theme.text_style(10.0, devmon.app.theme.muted()))
+                    devmon.app.uix.text_at(mut v, "tip-age", left + 9.0, top + 22.0, age, st2)
+                }
+            }
+            .None => ()
+        }
+    }
+    y = chart_y + chart_h + GAP
+
+    // ---- stats -----------------------------------------------------------
+    let stats_y = y
+    let col_w = (inner_w - 16.0) / 2.0
+    let stats = info.stats
+    for i in 0..stats.len() {
+        let row = stats[i]
+        let col = i % 2
+        let row_idx = i / 2
+        let cx = inner_x + col.to_f32() * (col_w + 16.0)
+        let cy = stats_y + row_idx.to_f32() * 43.0
+        stat_cell(mut v, "stat-$i", cx, cy, col_w, row.label, row.value, row.bar, row.key == "stat.vram")
+        if row.key == "stat.network" {
+            let hit_style = v.style(ui.Style.plain())
+            devmon.app.uix.box_at(mut v, "speed-hit", cx, cy, col_w, 34.0, hit_style, |mut _v| ())
+            if dev.source.is_local() {
+                v.on_click(devmon.app.Msg.SpeedTest)
+            }
+        }
+    }
+    y = stats_y + info.stats_h + GAP
+
+    // ---- details ---------------------------------------------------------
+    if info.show_details {
+        let summary_y = y
+        let line_st = v.style(ui.Style.plain().with_bg(devmon.app.theme.border()))
+        devmon.app.uix.rect_at(mut v, "sum-line", inner_x, summary_y, inner_w, 1.0, line_st)
+        let open = dev.details_open
+        let arrow_x = inner_x + 5.0
+        let arrow_y = summary_y + 16.0
+        devmon.app.uix.canvas_at(mut v, "sum-arrow", inner_x - 2.0, summary_y + 9.0, 14.0, 14.0, |mut c| {
+            if open {
+                devmon.app.paint.tri(mut c, 5.0, 5.0, 13.0, 5.0, 9.0, 10.0, devmon.app.theme.text2())
+            } else {
+                devmon.app.paint.tri(mut c, 7.0, 3.0, 12.0, 7.0, 7.0, 11.0, devmon.app.theme.text2())
+            }
+        })
+        let _ = (arrow_x, arrow_y)
+        let sum_style = v.style(ui.Style.plain().with_radius(0.0))
+        devmon.app.uix.box_at(mut v, "sum-hit", inner_x, summary_y, inner_w, 28.0, sum_style, |mut _v| ())
+        v.on_click(devmon.app.Msg.ToggleDetails { ix })
+        let sum_hot = v.is_hovered(v.last_id())
+        let sum_ink = if sum_hot { devmon.app.theme.text() } else { devmon.app.theme.text2() }
+        let sum_text = layout.label("details", devmon.text.t(lang, "Details"))
+        let sum_t_style = v.style(devmon.app.theme.text_style(12.0, sum_ink))
+        devmon.app.uix.text_at(mut v, "sum-text", inner_x + 14.0, summary_y + 8.0, sum_text, sum_t_style)
+        if open {
+            let dy = summary_y + 28.0 + 6.0
+            let items = info.details
+            for j in 0..items.len() {
+                let item = items[j]
+                match item {
+                    .Header { text } => {
+                        let st = v.style(devmon.app.theme.text_style(9.5, devmon.app.theme.muted()))
+                        devmon.app.uix.text_at(mut v, "d-h-$j", inner_x, dy, devmon.app.theme.tracked(text), st)
+                        dy += 21.0
+                    }
+                    .Kv { key, value } => {
+                        let k_style = v.style(devmon.app.theme.text_style(11.5, devmon.app.theme.muted()))
+                        devmon.app.uix.text_at(mut v, "d-k-$j", inner_x, dy, key, k_style)
+                        let kw = v.measure_text(key, ui.Font.sized(11.5, ui.FACE_REGULAR))
+                        let maxw = (inner_right - inner_x - kw - 10.0).max(20.0)
+                        let shown = devmon.app.uix.fit(mut v, value, 11.5, ui.FACE_REGULAR, maxw)
+                        devmon.app.uix.text_right_top(mut v, "d-v-$j", inner_right, dy, shown, 11.5, ui.FACE_REGULAR, devmon.app.theme.text())
+                        dy += 19.0
+                    }
+                    .Drive { name, used, total } => {
+                        let n_style = v.style(devmon.app.theme.text_style(11.5, devmon.app.theme.text2()))
+                        devmon.app.uix.text_at(mut v, "d-dn-$j", inner_x, dy, name, n_style)
+                        let pctv: f32 = if total > 0 { (used.to_f64() / total.to_f64() * 100.0).to_f32() } else { 0.0 }
+                        let pair = devmon.format.pair_bytes(used, total)
+                        let pct_txt = devmon.format.fixed(pctv.to_f64(), 0)
+                        let right_txt = "$pair · $pct_txt%"
+                        devmon.app.uix.text_right_top(mut v, "d-dr-$j", inner_right, dy, right_txt, 11.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+                        bar_at(mut v, "d-bar-$j", inner_x, dy + 19.0, inner_w, 4.0, pctv / 100.0, devmon.app.theme.text2())
+                        dy += 36.0
+                    }
+                    .Gap => {
+                        dy += 8.0
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn stat_cell(mut v: ui.View<devmon.app.Msg>, key: str, x: f32, y: f32, w: f32, label: str, value: str, bar: Option<f32>, is_vram: bool) {
+    let lab_style = v.style(devmon.app.theme.text_style(9.5, devmon.app.theme.muted()))
+    devmon.app.uix.text_at(mut v, "$key-l", x, y, devmon.app.theme.tracked(label), lab_style)
+    let shown = devmon.app.uix.fit(mut v, value, 12.0, ui.FACE_REGULAR, w)
+    let val_style = v.style(devmon.app.theme.text_style(12.0, devmon.app.theme.text()))
+    devmon.app.uix.text_at(mut v, "$key-v", x, y + 12.0, shown, val_style)
+    match bar {
+        .Some(frac) => {
+            let color = if is_vram { devmon.app.theme.gpu() } else { devmon.app.theme.gpu() }
+            bar_at(mut v, "$key-b", x, y + 31.0, w, 4.0, frac, color)
+        }
+        .None => ()
+    }
+}
+
+/// Thin track + fill bar (4 pt tall, radius 2).
+priv fn bar_at(mut v: ui.View<devmon.app.Msg>, key: str, x: f32, y: f32, w: f32, h: f32, frac: f32, color: ui.Color) {
+    let track_st = v.style(ui.Style.plain().with_bg(devmon.app.theme.grid()).with_radius(h * 0.5))
+    devmon.app.uix.rect_at(mut v, "$key-t", x, y, w, h, track_st)
+    let clamped = std.num.clamp(frac, 0.0, 1.0)
+    let fw = std.f32.max(w * clamped, 1.0)
+    let fill_st = v.style(ui.Style.plain().with_bg(color).with_radius(h * 0.5))
+    devmon.app.uix.rect_at(mut v, "$key-f", x, y, fw, h, fill_st)
+}
+
+priv fn legend_item(mut v: ui.View<devmon.app.Msg>, key: str, x: f32, cy: f32, color: ui.Color, label: str) -> f32 {
+    devmon.app.uix.canvas_at(mut v, "$key-ln", x, cy - 1.0, 10.0, 2.0, |mut c| {
+        c.line(ui.canvas.Pt.new(0.0, 1.0), ui.canvas.Pt.new(10.0, 1.0), devmon.app.paint.stroke(color, 2.0))
+    })
+    let lw = v.measure_text(label, ui.Font.sized(11.0, ui.FACE_REGULAR))
+    devmon.app.uix.text_left_center(mut v, "$key-tx", x + 16.0, cy, lw + 2.0, label, 11.0, ui.FACE_REGULAR, devmon.app.theme.text2())
+    x + 16.0 + lw + 12.0
+}
+
+/// "● 64°C" pill with an optional suffix, centered on `center_x`.
+pub fn temp_pill(mut v: ui.View<devmon.app.Msg>, key: str, center_x: f32, top: f32, text: str, dot: ui.Color, suffix: str) {
+    temp_pill_opt(mut v, key, center_x, top, text, dot, if suffix.is_empty() { .None } else { .Some(suffix.clone()) })
+}
+
+priv fn temp_pill_opt(mut v: ui.View<devmon.app.Msg>, key: str, center_x: f32, top: f32, text: str, dot: ui.Color, suffix: Option<str>) {
+    let w_text = v.measure_text(text, ui.Font.sized(10.5, ui.FACE_REGULAR))
+    let w_suffix = match suffix {
+        .Some(sfx) => v.measure_text(sfx, ui.Font.sized(10.0, ui.FACE_REGULAR)) + 4.0
+        .None => 0.0
+    }
+    let w = 8.0 + 7.0 + 5.0 + w_text + w_suffix + 8.0
+    let h = 18.0
+    let x = center_x - w * 0.5
+    let pill_st = v.style(ui.Style.plain().with_bg(devmon.app.theme.surface2()).with_radius(h * 0.5))
+    devmon.app.uix.rect_at(mut v, "$key-bg", x, top, w, h, pill_st)
+    let cy = top + h * 0.5
+    let dot_ink = dot
+    devmon.app.uix.canvas_at(mut v, "$key-dot", x + 8.0 + 3.5 - 4.0, cy - 4.0, 8.0, 8.0, |mut c| {
+        devmon.app.paint.disc(mut c, 4.0, 4.0, 3.5, dot_ink)
+    })
+    devmon.app.uix.text_left_center(mut v, "$key-tx", x + 8.0 + 7.0 + 5.0, cy, w_text + 2.0, text, 10.5, ui.FACE_REGULAR, devmon.app.theme.text())
+    match suffix {
+        .Some(sfx) => {
+            let sw = v.measure_text(sfx, ui.Font.sized(10.0, ui.FACE_REGULAR))
+            devmon.app.uix.text_right_center(mut v, "$key-sfx", x + w - 8.0, cy, sw + 2.0, sfx, 10.0, ui.FACE_REGULAR, devmon.app.theme.muted())
+        }
+        .None => ()
+    }
+}
+
+/// Suffix naming the hottest GPU sensor, like `gpu_temp_label` in the original.
+pub fn gpu_temp_label(gpu: devmon.model.Gpu) -> Option<str> {
+    let max = gpu.temp?
+    match gpu.temp_hotspot {
+        .Some(v) => if v >= max { return .Some("hot spot") }
+        .None => ()
+    }
+    match gpu.temp_mem {
+        .Some(v) => if v >= max { return .Some("mem") }
+        .None => ()
+    }
+    match gpu.temp_core {
+        .Some(v) => if v >= max { return .Some("die") }
+        .None => ()
+    }
+    .None
+}

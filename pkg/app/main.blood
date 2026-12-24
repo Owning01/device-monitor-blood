@@ -1,148 +1,1440 @@
 namespace devmon.app
 
-// Native window recreation of the Device Monitor card with pkg/ui: dark page,
-// the three gauges, the stat rows, the process list and three buttons.
+// Native Windows recreation of the Device Monitor widget on pkg/ui: a
+// frameless always-on-top panel with the custom title bar, the device cards
+// (rings, sparkline, stat grid, details) and the menus/modals of the original.
 
 @derive(Copy, Eq, std.Show)
+pub enum Win { Main }
+
 pub enum Msg {
+    Tick
     Refresh
-    ToggleDetails
-    ToggleLang
-    ToggleUnits
+    ToggleDetails { ix: u64 }
+    SpeedTest
+    OpenMenu { ix: u64 }
+    OpenRangeMenu { ix: u64 }
+    CloseMenus
+    SetRange { range: devmon.config.Range }
+    OpenProcesses { ix: u64 }
+    OpenSettings
+    OpenLayout
+    OpenAdd
+    OpenEdit { ix: u64 }
+    RemoveDevice { ix: u64 }
+    CardRefresh { ix: u64 }
+    ToggleCompact
+    Drag { kind: u8, dx: f32, dy: f32 }
+    DoubleClick
+    WinClose
+    WinMinimize
+    Quit
+    Noop
+    ToggleDeviceMenu
+    SelectDevice { ix: u64 }
+    OpenAddDevice
+    Esc
+    Seg { kind: u8, value: u8 }
+    ToggleOnTop
+    ToggleCompactCfg
+    CloseSettings
+    SettingsAdd
+    SettingsEdit { ix: u64 }
+    SettingsRemove { ix: u64 }
+    SettingsLayout
+    SettingsScroll { dy: f32 }
+    PollDrag { kind: u8, dx: f32 }
+    CloseTopModal
+    LayoutToggle { ix: u64 }
+    LayoutScroll { dy: f32 }
+    LayoutRestore
+    CloseLayout
+    FocusField { id: i64 }
+    FieldText { text: str }
+    FieldBackspace
+    FieldDone
+    ProcAsc
+    ProcGrouped
+    ProcClearSearch
+    ProcScroll { dy: f32 }
+    ProcClose
+    ProcMenu { ix: u64, x: f32, y: f32 }
+    ProcMenuClose
+    ProcAskKill
+    ProcReveal
+    ProcCancelKill
+    ProcConfirmKill
+    FormCancel
+    FormSave
+    FormTest
+    FormCopy
+    NetPump
+    FormScroll { dy: f32 }
+    TrayPoll
+    ChartHover { ix: u64, x: f32, y: f32 }
+    ChartLeave { ix: u64 }
 }
 
 pub struct State {
-    pub lang: devmon.text.Language = .Spanish
-    pub units: devmon.format.Units = .Celsius
-    pub expanded: bool = false
-    pub layout: devmon.config.Layout = devmon.config.Layout.new()
-    pub snapshot: Option<devmon.model.Snapshot> = .None
+    pub cfg: devmon.config.Config = devmon.config.Config.new()
+    pub devices: Vec<devmon.state.DeviceState> = []
     pub collector: devmon.collect.Collector = devmon.collect.Collector.new()
-    pub subtitle: str = ""
+    pub win_x: f32 = 80.0
+    pub win_y: f32 = 80.0
+    pub win_w: f32 = 400.0
+    pub win_h: f32 = 520.0
+    pub start_ns: u64 = 0
+    pub now_ms: u64 = 0
+    pub drag_x: f32 = 0.0
+    pub drag_y: f32 = 0.0
+    pub menu_ix: i64 = -1
+    pub range_ix: i64 = -1
+    pub speed_running: bool = false
+    pub speed_text: Option<str> = .None
+    pub speed_error: Option<str> = .None
+    /// The on-demand throughput test for the local machine.
+    pub speed_job: devmon.speed.Job = devmon.speed.Job {}
+    pub settings_open: bool = false
+    pub layout_edit: bool = false
+    pub processes_ix: i64 = -1
+    pub form_ix: i64 = -2
+    pub dev_menu_open: bool = false
+    pub closed_card_h: f32 = 0.0
+    pub compact_base_h: f32 = 0.0
+    pub fitted_h: f32 = 0.0
+    pub modal_prev_on: bool = false
+    pub modal_prev_w: f32 = 0.0
+    pub modal_prev_h: f32 = 0.0
+    pub layout_prev_on: bool = false
+    pub layout_prev_w: f32 = 0.0
+    pub layout_prev_h: f32 = 0.0
+    pub settings_scroll: f32 = 0.0
+    pub poll_start: f32 = 0.0
+    pub focus_id: i64 = 0
+    pub text_buf: str = ""
+    pub layout_scroll: f32 = 0.0
+    pub proc_sort: u8 = 0
+    pub proc_asc: bool = false
+    pub proc_grouped: bool = true
+    pub proc_search: str = ""
+    pub proc_pending: bool = false
+    pub proc_pending_name: str = ""
+    pub proc_pending_pids: Vec<u32> = []
+    pub proc_status: Option<str> = .None
+    pub proc_scroll: f32 = 0.0
+    pub proc_menu_on: bool = false
+    pub proc_menu_title: str = ""
+    pub proc_menu_exe: str = ""
+    pub proc_menu_protected: bool = false
+    pub proc_menu_pids: Vec<u32> = []
+    pub proc_menu_x: f32 = 0.0
+    pub proc_menu_y: f32 = 0.0
+    pub form: devmon.app.form.FormData = devmon.app.form.FormData {}
+    pub form_scroll: f32 = 0.0
+    /// One non-blocking poller per enabled HTTP source.
+    pub net: Vec<devmon.netpoll.Job> = []
+    /// One hidden ssh child per enabled SSH source.
+    pub ssh: Vec<devmon.ssh.Job> = []
+    /// Parked in the notification area: the window hides, pollers keep going.
+    pub hidden: bool = false
+    pub tray_ready: bool = false
+    pub llm_on: bool = false
+    pub llm_checked_ms: u64 = 0
+    pub tray_sig: u64 = 0xFFFF_FFFFu64
+    pub pending_focus: bool = false
+    pub top_applied: bool = false
+    pub sz_seen_x: f32 = 0.0
+    pub sz_seen_y: f32 = 0.0
+    pub sz_seen_w: f32 = 0.0
+    pub sz_seen_h: f32 = 0.0
+    pub sz_miss: u64 = 0
+    pub chart_hover_ix: i64 = -1
+    pub chart_hx: f32 = 0.0
+    pub chart_hy: f32 = 0.0
 }
 
-priv fn now_ms() -> u64 needs { std.sys.Clock } {
+pub const HEADER_H: f32 = 44.0
+pub const COMPACT_W: f32 = 400.0
+pub const COMPACT_H: f32 = 520.0
+pub const EXPANDED_W: f32 = 1060.0
+pub const EXPANDED_H: f32 = 650.0
+pub const CARD_MIN_W: f32 = 300.0
+pub const GAP: f32 = 16.0
+
+/// Monotonic milliseconds since boot (same time base as the original widget's
+/// Instant timestamps, so the sparkline maps recent samples to the right edge
+/// even during the first minutes of a run).
+priv fn clock_ms(_s: State) -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1_000_000
 }
 
-priv fn refresh(mut s: State) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let snap = s.collector.sample(now_ms())
-    s.subtitle = devmon.render.subtitle(snap, s.lang)
-    s.snapshot = .Some(snap)
+pub fn selected_index(s: State) -> u64 {
+    if s.devices.len() == 0 {
+        return 0
+    }
+    if s.cfg.selected < s.devices.len() { s.cfg.selected } else { s.devices.len() - 1 }
 }
 
-priv fn draw(s: State, mut v: ui.View<Msg>) {
-    let page = v.style(ui.Style.plain().with_bg(ui.Color.srgb(13, 13, 13, 1.0)).with_pad_all(14.0))
-    let card = v.style(ui.Style.plain().with_bg(ui.Color.srgb(26, 26, 25, 1.0)).with_radius(12.0).with_pad_all(12.0))
-    let title_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(240, 239, 236, 1.0)).with_font(ui.Font.sized(16.0, ui.FACE_SEMIBOLD)))
-    let name_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(240, 239, 236, 1.0)).with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)))
-    let body_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(195, 194, 183, 1.0)).with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)))
-    let muted_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(137, 135, 129, 1.0)).with_font(ui.Font.sized(11.0, ui.FACE_REGULAR)))
-    let mono_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(195, 194, 183, 1.0)).with_font(ui.Font.sized(12.0, ui.FACE_MONO)))
-    let cpu_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(57, 135, 229, 1.0)).with_font(ui.Font.sized(13.0, ui.FACE_MONO)))
-    let gpu_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(217, 89, 38, 1.0)).with_font(ui.Font.sized(13.0, ui.FACE_MONO)))
-    let mem_style = v.style(ui.Style.plain().with_color(ui.Color.srgb(25, 158, 112, 1.0)).with_font(ui.Font.sized(13.0, ui.FACE_MONO)))
-    let btn_style = v.style(ui.Style.plain().with_bg(ui.Color.srgb(35, 35, 33, 1.0)).with_hover_bg(ui.Color.srgb(44, 44, 42, 1.0)).with_color(ui.Color.srgb(240, 239, 236, 1.0)).with_radius(8.0).with_pad_xy(10.0, 6.0).with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)))
+/// Polls every device for a fresh sample. The local machine is sampled
+/// synchronously; remote devices are filled in by the HTTP client.
+priv fn sample_all(mut s: State) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, devmon.win.WinMetrics } {
+    s.now_ms = clock_ms(s)
+    for i in 0..s.devices.len() {
+        let enabled = s.devices[i].source.enabled
+        let local = s.devices[i].source.is_local()
+        if enabled && local {
+            let snap = s.collector.sample(s.now_ms)
+            s.devices[i].push(snap, s.now_ms)
+        }
+    }
+}
 
-    v.col("page", ui.Box { style: page, gap: 10.0 }, { mut v =>
-        v.text("title", "Device Monitor", title_style)
-        match s.snapshot {
-            .Some(snap) => {
-                let host = if snap.hostname.is_empty() { "—" } else { snap.hostname.clone() }
-                v.text("host", host, name_style)
-                v.text("subtitle", s.subtitle.clone(), muted_style)
-                v.col("card", ui.Box { style: card, gap: 6.0 }, { mut v =>
-                    let gauges = devmon.render.gauge_lines(snap, s.lang, s.units, s.layout)
-                    for i in 0..gauges.len() {
-                        let gstyle = match i {
-                            0 => cpu_style
-                            1 => gpu_style
-                            _ => mem_style
-                        }
-                        v.text("gauge-$i", gauges[i].clone(), gstyle)
-                    }
-                    let rows = devmon.render.stat_rows(snap, s.lang, s.units, s.layout)
-                    for i in 0..rows.len() {
-                        let r = rows[i]
-                        let key = r.key.clone()
-                        let value = r.value.clone()
-                        v.row("stat-$i", ui.Box { gap: 8.0 }, { mut v =>
-                            v.text("k", key, muted_style)
-                            v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
-                            v.text("v", value, body_style)
-                        })
-                    }
-                })
-                if s.expanded {
-                    v.col("processes", ui.Box { style: card, gap: 4.0 }, { mut v =>
-                        v.text("processes-title", devmon.text.t(s.lang, "Processes"), name_style)
-                        let lines = devmon.render.process_lines(snap, 8)
-                        if lines.len() == 0 {
-                            v.text("no-procs", devmon.text.t(s.lang, "The agent has not reported processes yet"), muted_style)
-                        }
-                        for i in 0..lines.len() {
-                            v.text("proc-$i", lines[i].clone(), mono_style)
+priv fn save_cfg(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    s.cfg.window = .Some(devmon.config.WindowState { x: s.win_x, y: s.win_y, width: s.win_w, height: s.win_h })
+    devmon.config.save(s.cfg)
+}
+
+/// Fits the compact window to the selected card: natural height while closed,
+/// growing by the details height (capped before the screen bottom) when open.
+priv fn fit_compact(mut s: State) {
+    if !s.cfg.compact { return }
+    if s.modal_prev_on { return }
+    if s.layout_edit { return }
+    let ix = selected_index(s)
+    let cw = s.win_w - 20.0
+    let ch = devmon.app.cardview.height(s, ix, cw)
+    let screen_h = 864.0
+    let top = if s.win_y > 0.0 { s.win_y } else { 0.0 }
+    let max_h = std.num.clamp(screen_h - top - 24.0, 420.0, screen_h - 60.0)
+    let natural = HEADER_H + 2.0 + ch + 10.0
+    let natural_closed = if natural < max_h { natural } else { max_h }
+    let open = ix < s.devices.len() && s.devices[ix].details_open
+    if open {
+        let extra = ch - s.closed_card_h
+        let ex = if extra > 0.0 { extra } else { 0.0 }
+        let cap = if max_h < 880.0 { max_h } else { 880.0 }
+        let want = s.compact_base_h + ex
+        let fitted = if want < cap { want } else { cap }
+        s.win_h = fitted
+        s.fitted_h = fitted
+    } else {
+        s.closed_card_h = ch
+        s.compact_base_h = natural_closed
+        // A height the user dragged away from the fitted one stays until the
+        // next details toggle (the original widget behaves the same way).
+        let user_resized = s.fitted_h > 0.0 && (s.win_h - s.fitted_h).abs() > 8.0
+        if !user_resized {
+            s.win_h = natural_closed
+            s.fitted_h = natural_closed
+        }
+    }
+}
+
+priv fn switch_compact(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    let compact = !s.cfg.compact
+    s.cfg.compact = compact
+    s.menu_ix = -1
+    s.range_ix = -1
+    s.dev_menu_open = false
+    s.modal_prev_on = false
+    if compact {
+        let ww = s.win_w
+        if ww < 340.0 { ww = 340.0 }
+        if ww > 560.0 { ww = 560.0 }
+        s.win_w = ww
+        if s.compact_base_h > 0.0 {
+            s.win_h = std.num.clamp(s.compact_base_h, 420.0, 900.0)
+        }
+        s.fitted_h = 0.0
+        fit_compact(mut s)
+    } else {
+        s.compact_base_h = s.win_h
+        if s.win_w < EXPANDED_W { s.win_w = EXPANDED_W }
+        if s.win_h < EXPANDED_H { s.win_h = EXPANDED_H }
+    }
+    save_cfg(mut s)
+}
+
+pub fn content_base_w(s: State) -> f32 {
+    if s.layout_edit { s.win_w - devmon.app.editor.WIDTH } else { s.win_w }
+}
+
+priv fn open_editor(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    if s.layout_edit { return }
+    s.layout_edit = true
+    s.settings_open = false
+    s.layout_scroll = 0.0
+    s.focus_id = 0
+    if s.cfg.compact {
+        s.layout_prev_w = s.win_w
+        s.layout_prev_h = s.win_h
+        s.layout_prev_on = true
+        let nw = s.win_w + devmon.app.editor.WIDTH
+        if nw > 1524.0 { nw = 1524.0 }
+        s.win_w = nw
+        let nh: f32 = 760.0
+        if nh > 852.0 { nh = 852.0 }
+        s.win_h = nh
+        s.fitted_h = 0.0
+    }
+}
+
+priv fn close_editor(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    if !s.layout_edit { return }
+    s.layout_edit = false
+    s.focus_id = 0
+    if s.layout_prev_on {
+        s.layout_prev_on = false
+        let ww = std.num.clamp(s.layout_prev_w, 340.0, 560.0)
+        s.win_w = ww
+        s.win_h = s.layout_prev_h
+        s.fitted_h = 0.0
+        fit_compact(mut s)
+    }
+}
+
+// ---- layout ---------------------------------------------------------------
+
+pub fn columns(content_w: f32) -> u64 {
+    let cols = ((content_w + GAP) / (CARD_MIN_W + GAP)).floor().to_i64()
+    if cols < 1 { cols = 1 }
+    if cols > 4 { cols = 4 }
+    cols.to_u64()
+}
+
+pub fn column_width(content_w: f32, cols: u64) -> f32 {
+    (content_w - GAP * (cols - 1).to_f32()) / cols.to_f32()
+}
+
+/// Total scrollable height of the expanded card grid.
+pub fn cards_height(s: State, cols: u64, col_w: f32) -> f32 {
+    let total: f32 = 0.0
+    for c in 0..cols {
+        let y = GAP
+        let i = c
+        while i < s.devices.len() {
+            let ch = devmon.app.cardview.height(s, i, col_w)
+            y += ch + GAP + 8.0
+            i += cols
+        }
+        if y > total { total = y }
+    }
+    total
+}
+
+/// Window-relative position and width of card `ix` in the expanded grid.
+pub fn card_pos(s: State, ix: u64) -> (f32, f32, f32) {
+    let content_w = content_base_w(s) - 36.0
+    let cols = columns(content_w)
+    let col_w = column_width(content_w, cols)
+    let c = ix % cols
+    let y = HEADER_H + GAP
+    let i = c
+    while i < ix {
+        y += devmon.app.cardview.height(s, i, col_w) + GAP + 8.0
+        i += cols
+    }
+    (18.0 + c.to_f32() * (col_w + GAP), y, col_w)
+}
+
+// ---- drawing --------------------------------------------------------------
+
+priv fn draw(_w: Win, s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
+    v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }, { mut v =>
+        let page = v.style(ui.Style.plain().with_bg(devmon.app.theme.page()).with_radius(14.0).with_border(1.0, devmon.app.theme.border()))
+        v.rect("page", ui.Box.fill().with_style(page))
+        draw_titlebar(mut v, s)
+        let base_w = content_base_w(s)
+        if s.cfg.compact {
+            let ix = selected_index(s)
+            devmon.app.cardview.draw(mut v, s, ix, 10.0, HEADER_H + 2.0, base_w - 20.0)
+        } else {
+            let content_w = base_w - 36.0
+            let cols = columns(content_w)
+            let col_w = column_width(content_w, cols)
+            let body_h = s.win_h - HEADER_H
+            let pad = ui.Insets { left: 18.0, top: HEADER_H, right: 0.0, bottom: 0.0 }
+            let ch_total = cards_height(s, cols, col_w)
+            v.col("main-scroll-wrap", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+                v.scroll("main-scroll", ui.Box { w: ui.Sizing.Fixed { pt: content_w }, h: ui.Sizing.Fixed { pt: body_h } }, { mut v =>
+                    v.stack("main-cards", ui.Box { w: ui.Sizing.Fixed { pt: content_w }, h: ui.Sizing.Fixed { pt: ch_total } }, { mut v =>
+                        for c in 0..cols {
+                            let x = c.to_f32() * (col_w + GAP)
+                            let y = GAP
+                            let i = c
+                            while i < s.devices.len() {
+                                let ch = devmon.app.cardview.height(s, i, col_w)
+                                devmon.app.cardview.draw(mut v, s, i, x, y, col_w)
+                                y += ch + GAP + 8.0
+                                i += cols
+                            }
                         }
                     })
-                }
-            }
-            .None => v.text("waiting", devmon.text.t(s.lang, "waiting for data"), muted_style)
+                })
+            })
         }
-        v.row("buttons", ui.Box { gap: 8.0, align: .Center }, { mut v =>
-            v.button_styled("refresh", devmon.text.t(s.lang, "Refresh now"), btn_style, Msg.Refresh)
-            let details_label = if s.expanded {
-                devmon.text.t(s.lang, "Done")
-            } else {
-                devmon.text.t(s.lang, "Details")
-            }
-            v.button_styled("details", details_label, btn_style, Msg.ToggleDetails)
-            v.button_styled("lang", s.lang.label(), btn_style, Msg.ToggleLang)
-            v.button_styled("units", s.units.label(), btn_style, Msg.ToggleUnits)
-        })
+        if s.layout_edit {
+            devmon.app.editor.draw(mut v, s)
+        }
+        if s.settings_open {
+            devmon.app.settings.draw(mut v, s)
+        }
+        if s.processes_ix >= 0 && s.processes_ix.to_u64() < s.devices.len() {
+            devmon.app.processes.draw(mut v, s)
+        }
+        if s.form_ix != -2 {
+            devmon.app.form.draw(mut v, s)
+        }
+        devmon.app.popups.draw(mut v, s)
     })
 }
 
-priv fn apply(mut s: State, move msg: Msg) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    match move msg {
-        .Refresh => refresh(mut s)
-        .ToggleDetails => s.expanded = !s.expanded
-        .ToggleLang => {
-            s.lang = match s.lang {
-                .Spanish => .English
-                .English => .Spanish
+priv fn draw_titlebar(mut v: ui.View<Msg>, s: State) {
+    let w = s.win_w
+    // Esc closes menus first, then dialogs, like the original. A window
+    // shortcut (not a focus-owned on_key) so it fires with the modal open.
+    v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Esc)
+    // Header strip: drag to move, double click to toggle compact.
+    let plain = v.style(ui.Style.plain())
+    devmon.app.uix.box_at(mut v, "titlebar", 0.0, 0.0, w, HEADER_H, plain, |mut _v| ())
+    v.on_drag(|ev| {
+        let kind: u8 = match ev.kind {
+            .Start => 0u8
+            .Move => 1u8
+            .End => 2u8
+            .Cancel => 3u8
+        }
+        .Some(Msg.Drag { kind, dx: ev.dx, dy: ev.dy })
+    })
+    v.on_input(|move e| {
+        match e.kind {
+            .Down { button: _, clicks } => {
+                if clicks >= 2u32 { .Send(Msg.DoubleClick) } else { .Pass }
             }
-            match s.snapshot {
-                .Some(snap) => s.subtitle = devmon.render.subtitle(snap, s.lang)
-                .None => {}
+            _ => .Pass
+        }
+    })
+    // Logo, right of the left inset.
+    devmon.app.uix.icon_at(mut v, "logo", 12.0, 12.5, 19.0, .Logo, devmon.app.theme.accent(), 1.5)
+    if s.cfg.compact {
+        // Device selector: hover fill, status dot, fitted name and chevron.
+        let sel_w = w - 159.0
+        devmon.app.uix.box_at(mut v, "dev-select", 39.0, 7.0, sel_w, 30.0, plain, |mut _v| ())
+        v.on_click(Msg.ToggleDeviceMenu)
+        let hot = v.is_hovered(v.last_id())
+        if hot {
+            let hb = v.style(ui.Style.plain().with_bg(devmon.app.theme.surface2()).with_radius(7.0))
+            devmon.app.uix.rect_at(mut v, "sel-hv", 39.0, 7.0, sel_w, 30.0, hb)
+        }
+        let ix = selected_index(s)
+        let online = false
+        let raw_name = devmon.text.t(s.cfg.language, "No device")
+        if ix < s.devices.len() {
+            online = s.devices[ix].online
+            raw_name = devmon.text.device_name(s.cfg.language, s.devices[ix].display_name())
+        }
+        let dot_col = if online { devmon.app.theme.good() } else { devmon.app.theme.muted() }
+        devmon.app.uix.canvas_at(mut v, "sel-dot", 44.0, 16.0, 12.0, 12.0, |mut c| {
+            devmon.app.paint.disc(mut c, 6.0, 6.0, 3.5, dot_col)
+        })
+        let maxw = (sel_w - 46.0).max(20.0)
+        let nm = devmon.app.uix.fit(mut v, raw_name, 12.5, ui.FACE_SEMIBOLD, maxw)
+        devmon.app.uix.text_left_center(mut v, "sel-name", 60.0, 22.0, maxw + 4.0, nm, 12.5, ui.FACE_SEMIBOLD, devmon.app.theme.text())
+        devmon.app.uix.icon_at(mut v, "sel-chev", 39.0 + sel_w - 18.0, 16.0, 12.0, .ChevronDown, devmon.app.theme.muted(), 1.4)
+    } else {
+        let title = "Device Monitor"
+        let tw = v.measure_text(title, ui.Font.sized(13.5, ui.FACE_SEMIBOLD))
+        devmon.app.uix.text_left_center(mut v, "title", 47.0, 22.6, tw + 2.0, title, 13.5, ui.FACE_SEMIBOLD, devmon.app.theme.text())
+        let online: u64 = 0
+        for d in s.devices {
+            if d.online { online += 1 }
+        }
+        let count = devmon.text.devices_online(s.cfg.language, online, s.devices.len())
+        let cw = v.measure_text(count, ui.Font.sized(11.5, ui.FACE_REGULAR))
+        devmon.app.uix.text_left_center(mut v, "count", 47.0 + tw + 18.0, 22.4, cw + 2.0, count, 11.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+    }
+
+    // Window buttons, right to left, 26pt wide with 1pt gaps (27pt pitch).
+    let bx = w - 34.0
+    title_button(mut v, "win-close", bx, .Close, devmon.app.theme.muted(), ui.Color.srgb(255, 255, 255, 1.0), devmon.app.theme.close_red(), 10.4, 1.6, Msg.WinClose)
+    bx -= 27.0
+    title_button(mut v, "win-min", bx, .Minus, devmon.app.theme.muted(), devmon.app.theme.text(), devmon.app.theme.hover(), 11.44, 1.5, Msg.WinMinimize)
+    bx -= 27.0
+    title_button(mut v, "win-gear", bx, .Gear, devmon.app.theme.muted(), devmon.app.theme.text(), devmon.app.theme.hover(), 11.44, 1.5, Msg.OpenSettings)
+    bx -= 27.0
+    if s.cfg.compact {
+        title_button(mut v, "win-layout", bx, .Expand, devmon.app.theme.muted(), devmon.app.theme.text(), devmon.app.theme.hover(), 11.44, 1.5, Msg.ToggleCompact)
+    } else {
+        title_button(mut v, "win-layout", bx, .Collapse, devmon.app.theme.muted(), devmon.app.theme.text(), devmon.app.theme.hover(), 11.44, 1.5, Msg.ToggleCompact)
+        bx -= 27.0
+        title_button(mut v, "win-refresh", bx, .Refresh, devmon.app.theme.muted(), devmon.app.theme.text(), devmon.app.theme.hover(), 11.44, 1.5, Msg.Refresh)
+        bx -= 27.0
+        title_button(mut v, "win-add", bx, .Plus, devmon.app.theme.muted(), ui.Color.srgb(255, 255, 255, 1.0), devmon.app.theme.accent().with_alpha(0.85), 11.44, 1.6, Msg.OpenAdd)
+    }
+}
+priv fn title_button(mut v: ui.View<Msg>, key: str, x: f32, icon: devmon.app.icons.Icon, idle: ui.Color, hot: ui.Color, hover_bg: ui.Color, icon_box: f32, weight: f32, move msg: Msg) {
+    let plain = v.style(ui.Style.plain())
+    devmon.app.uix.box_at(mut v, key, x, 9.0, 26.0, 26.0, plain, |mut _v| ())
+    v.on_click(move msg)
+    let hovered = v.is_hovered(v.last_id())
+    let box_sz = if hovered && key == "win-add" { 12.0 } else { icon_box }
+    if hovered {
+        let bg = v.style(ui.Style.plain().with_bg(hover_bg).with_radius(7.0))
+        devmon.app.uix.rect_at(mut v, "${key}-bg", x, 9.0, 26.0, 26.0, bg)
+    }
+    let off = (26.0 - box_sz) * 0.5
+    devmon.app.uix.icon_at(mut v, "${key}-ic", x + off, 9.0 + off, box_sz, icon, if hovered { hot } else { idle }, weight)
+}
+
+// ---- update ----------------------------------------------------------------
+
+priv fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    let poll_ms = (s.cfg.poll_secs * 1000).to_i64()
+    sh.window_with(Win.Main, "Device Monitor", ui.app.WindowSpec {
+        kind: .FloatingPanel {
+            size: ui.app.Size.new(s.win_w, s.win_h)
+            origin: .Some(ui.app.Point.new(s.win_x, s.win_y))
+            min: .None
+            focus: .NonActivating
+            close: .Ask
+            visible: !s.hidden
+        }
+    })
+    sh.on_close(Msg.WinClose)
+    sh.every("poll", std.time.millis(poll_ms), Msg.Tick)
+    sh.every("tray", std.time.millis(100), Msg.TrayPoll)
+    // While a remote request is in flight, wake up often to move it along.
+    if devmon.netpoll.busy(s.net) {
+        sh.every("net", std.time.millis(30), Msg.NetPump)
+    }
+    if devmon.ssh.busy(s.ssh) {
+        sh.every("ssh", std.time.millis(30), Msg.NetPump)
+    }
+    if devmon.speed.running(s.speed_job) {
+        sh.every("speed", std.time.millis(10), Msg.NetPump)
+    }
+}
+
+
+
+priv fn net_find_device(s: State, id: str) -> i64 {
+    let found: i64 = -1
+    let i: u64 = 0
+    while i < s.devices.len() {
+        if s.devices[i].source.id == id { found = i.to_i64() }
+        i += 1u64
+    }
+    found
+}
+
+priv fn net_apply(mut s: State, id: str, ok: bool, text: str, now_ms: u64) {
+    let ix = net_find_device(s, id)
+    if ix < 0 { return }
+    let k = ix.to_u64()
+    if ok {
+        let snap: Option<devmon.model.Snapshot> = try {
+            .Some(std.json.decode<devmon.model.Snapshot>(text)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        match snap {
+            .Some(sn) => s.devices[k].push(sn, now_ms)
+            .None => {
+                let msg = devmon.text.t(s.cfg.language, "bad response")
+                s.devices[k].mark_failed(msg.clone())
             }
         }
-        .ToggleUnits => {
-            s.units = match s.units {
-                .Celsius => .Fahrenheit
-                .Fahrenheit => .Celsius
+    } else {
+        s.devices[k].mark_failed(text)
+    }
+}
+
+/// Keeps one poller per enabled HTTP source: drops the ones whose device was
+/// removed, creates the new ones and restarts a poller whose address or token
+/// changed.
+priv fn net_sync(mut s: State) needs { std.sys.Net } {
+    let old = std.mem.take(mut s.net)
+    let kept: Vec<devmon.netpoll.Job> = []
+    let poll_ms = s.cfg.poll_secs * 1000u64
+    let n = s.cfg.sources.len()
+    for ci in 0..n {
+        let enabled = s.cfg.sources[ci].enabled
+        let is_http = s.cfg.sources[ci].kind == .Http
+        if enabled && is_http {
+            let id = s.cfg.sources[ci].id.clone()
+            let url = s.cfg.sources[ci].metrics_url()
+            let token = s.cfg.sources[ci].token.clone()
+            let hit: i64 = -1
+            let i: u64 = 0
+            while i < old.len() {
+                if old[i].id == id { hit = i.to_i64() }
+                i += 1u64
+            }
+            if hit >= 0 {
+                let at = hit.to_u64()
+                match old.try_remove(at) {
+                    .Some(j) => {
+                        j.poll_ms = poll_ms
+                        if j.url != url || j.token != token {
+                            devmon.netpoll.close(mut j)
+                            j.url = url
+                            j.token = token
+                            j.next_ms = 0u64
+                        }
+                        kept.push(j)
+                    }
+                    .None => ()
+                }
+            } else {
+                kept.push(devmon.netpoll.Job.new(id, url, token, poll_ms))
+            }
+        }
+    }
+    while old.len() > 0 {
+        match old.try_remove(old.len() - 1) {
+            .Some(j) => devmon.netpoll.close(mut j)
+            .None => ()
+        }
+    }
+    s.net = kept
+}
+
+priv fn net_kick(mut s: State) {
+    for i in 0..s.net.len() {
+        s.net[i].next_ms = 0u64
+    }
+}
+
+/// Starts every poller that is due. Non-blocking: the dial is opened and the
+/// request queued; `net_pump` moves it forward on later turns.
+priv fn net_begin_due(mut s: State) needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let now = clock_ms(s)
+    for i in 0..s.net.len() {
+        if s.net[i].phase == 0u8 && now >= s.net[i].next_ms {
+            let o = devmon.netpoll.begin(mut s.net[i], now)
+            match move o {
+                .Pending => ()
+                .Done { ok, text } => {
+                    let id = s.net[i].id.clone()
+                    let pm = s.net[i].poll_ms
+                    s.net[i].next_ms = now + pm
+                    net_apply(mut s, id, ok, text, now)
+                }
             }
         }
     }
 }
 
+priv fn net_pump(mut s: State) needs { std.sys.Net, std.sys.Clock } {
+    let now = clock_ms(s)
+    for i in 0..s.net.len() {
+        if s.net[i].phase != 0u8 {
+            let o = devmon.netpoll.pump(mut s.net[i], now)
+            match move o {
+                .Pending => ()
+                .Done { ok, text } => {
+                    let id = s.net[i].id.clone()
+                    let pm = s.net[i].poll_ms
+                    s.net[i].next_ms = now + pm
+                    net_apply(mut s, id, ok, text, now)
+                }
+            }
+        }
+    }
+}
+
+/// Whole Mbps, the unit the Rust widget prints for the speed test.
+priv fn fmt_mbps(v: f32) -> str {
+    let n = (v + 0.5).floor().to_u64()
+    "${n}"
+}
+
+priv fn speed_collect(mut s: State) {
+    if s.speed_running && !devmon.speed.running(s.speed_job) {
+        s.speed_running = false
+        if s.speed_job.error.len() > 0 {
+            s.speed_error = .Some(s.speed_job.error.clone())
+            s.speed_text = .None
+        } else {
+            s.speed_text = .Some("↓ ${fmt_mbps(s.speed_job.down_mbps)} Mbps   ↑ ${fmt_mbps(s.speed_job.up_mbps)} Mbps")
+            s.speed_error = .None
+        }
+    }
+}
+
+priv fn speed_pump(mut s: State) needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    if devmon.speed.running(s.speed_job) {
+        devmon.speed.pump(mut s.speed_job, clock_ms(s))
+    }
+    speed_collect(mut s)
+}
+
+/// Keeps one ssh poller per enabled SSH source: drops the ones whose device
+/// was removed, creates the new ones and restarts a poller whose target, port
+/// or command changed.
+priv fn ssh_sync(mut s: State) needs { devmon.win.WinMetrics } {
+    let old = std.mem.take(mut s.ssh)
+    let kept: Vec<devmon.ssh.Job> = []
+    let poll_ms = s.cfg.poll_secs * 1000u64
+    let n = s.cfg.sources.len()
+    for ci in 0..n {
+        let enabled = s.cfg.sources[ci].enabled
+        let is_ssh = s.cfg.sources[ci].kind == .Ssh
+        if enabled && is_ssh {
+            let id = s.cfg.sources[ci].id.clone()
+            let target = s.cfg.sources[ci].target.trim().clone()
+            let port = s.cfg.sources[ci].ssh_port
+            let raw_cmd = s.cfg.sources[ci].ssh_command.trim().clone()
+            let command = if raw_cmd.len() == 0 { devmon.ssh.DEFAULT_COMMAND } else { raw_cmd }
+            let hit: i64 = -1
+            let i: u64 = 0
+            while i < old.len() {
+                if old[i].id == id { hit = i.to_i64() }
+                i += 1u64
+            }
+            if hit >= 0 {
+                let at = hit.to_u64()
+                match old.try_remove(at) {
+                    .Some(j) => {
+                        j.poll_ms = poll_ms
+                        if j.target != target || j.port != port || j.command != command {
+                            devmon.ssh.close(mut j)
+                            j.target = target
+                            j.port = port
+                            j.command = command
+                            j.next_ms = 0u64
+                        }
+                        kept.push(j)
+                    }
+                    .None => ()
+                }
+            } else {
+                kept.push(devmon.ssh.Job.new(id, target, port, command, poll_ms))
+            }
+        }
+    }
+    while old.len() > 0 {
+        match old.try_remove(old.len() - 1) {
+            .Some(j) => devmon.ssh.close(mut j)
+            .None => ()
+        }
+    }
+    s.ssh = kept
+}
+
+priv fn ssh_kick(mut s: State) {
+    for i in 0..s.ssh.len() {
+        s.ssh[i].next_ms = 0u64
+    }
+}
+
+priv fn ssh_begin_due(mut s: State) needs { devmon.win.WinMetrics, std.sys.Clock } {
+    let now = clock_ms(s)
+    for i in 0..s.ssh.len() {
+        if s.ssh[i].phase == 0u8 && now >= s.ssh[i].next_ms {
+            let o = devmon.ssh.begin(mut s.ssh[i], now)
+            match move o {
+                .Pending => ()
+                .Done { ok, text } => {
+                    let id = s.ssh[i].id.clone()
+                    let pm = s.ssh[i].poll_ms
+                    s.ssh[i].next_ms = now + pm
+                    net_apply(mut s, id, ok, text, now)
+                }
+            }
+        }
+    }
+}
+
+priv fn ssh_pump(mut s: State) needs { devmon.win.WinMetrics, std.sys.Clock } {
+    let now = clock_ms(s)
+    let lang = s.cfg.language
+    for i in 0..s.ssh.len() {
+        if s.ssh[i].phase != 0u8 {
+            let o = devmon.ssh.pump(mut s.ssh[i], now, lang)
+            match move o {
+                .Pending => ()
+                .Done { ok, text } => {
+                    let id = s.ssh[i].id.clone()
+                    let pm = s.ssh[i].poll_ms
+                    s.ssh[i].next_ms = now + pm
+                    net_apply(mut s, id, ok, text, now)
+                }
+            }
+        }
+    }
+}
+
+/// Applies whatever the user picked in the notification area, refreshes the
+/// tray menu captions and checks for a second launch asking for the window.
+priv fn poll_tray(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, devmon.win.WinMetrics, std.sys.Process } {
+    s.tray_ready = devmon.win.tray_ready()
+    if !s.top_applied && s.tray_ready {
+        s.top_applied = true
+        devmon.win.set_topmost(s.cfg.always_on_top)
+        devmon.win.enable_resize()
+    }
+    let now = clock_ms(s)
+    if s.llm_checked_ms == 0u64 || now >= s.llm_checked_ms + 1000u64 {
+        s.llm_checked_ms = now
+        s.llm_on = devmon.win.llm_running()
+    }
+    let lang = s.cfg.language
+    let langc: u64 = match lang {
+        .Spanish => 0u64
+        .English => 1u64
+    }
+    let sig = langc * 2u64 + (if s.llm_on { 1u64 } else { 0u64 })
+    if sig != s.tray_sig {
+        s.tray_sig = sig
+        let lstart = devmon.text.t(lang, "Start local LLM")
+        let lstop = devmon.text.t(lang, "Stop local LLM")
+        devmon.win.tray_set_labels(devmon.text.t(lang, "Show Device Monitor"), devmon.text.t(lang, "Hide"), lstart, lstop, devmon.text.t(lang, "Quit"), s.llm_on)
+    }
+    let act = devmon.win.tray_poll()
+    if act == 4 {
+        save_cfg(mut s)
+        cmds.quit()
+        return
+    }
+    if act == 1 {
+        s.hidden = false
+        s.pending_focus = true
+    } else if act == 2 {
+        s.hidden = true
+    } else if act == 3 {
+        if s.llm_on {
+            devmon.win.llm_stop()
+        } else {
+            devmon.win.llm_start()
+        }
+        s.llm_checked_ms = 0u64
+    }
+    let flag = std.path.join(devmon.config.config_dir(), "show.flag")
+    if devmon.win.show_flag_take(flag) {
+        s.hidden = false
+        s.pending_focus = true
+    }
+    // Adopt a size or position the user dragged by an edge: wait for two
+    // polls with the same mismatch so a programmatic resize still in flight is
+    // never undone.
+    if !s.hidden && !s.modal_prev_on && !s.layout_edit {
+        let (ax, ay, aw, ah) = devmon.win.logical_rect()
+        if aw > 10.0 && ah > 10.0 {
+            let nearx = (ax - s.win_x).abs() <= 1.5
+            let neary = (ay - s.win_y).abs() <= 1.5
+            let nearw = (aw - s.win_w).abs() <= 1.5
+            let nearh = (ah - s.win_h).abs() <= 1.5
+            let steady = (s.sz_seen_x - s.win_x).abs() <= 0.01 && (s.sz_seen_y - s.win_y).abs() <= 0.01 && (s.sz_seen_w - s.win_w).abs() <= 0.01 && (s.sz_seen_h - s.win_h).abs() <= 0.01
+            if nearx && neary && nearw && nearh {
+                s.sz_miss = 0u64
+            } else if steady {
+                s.sz_miss += 1u64
+                if s.sz_miss >= 2u64 {
+                    s.sz_miss = 0u64
+                    if !nearx { s.win_x = ax }
+                    if !neary { s.win_y = ay }
+                    if !nearw { s.win_w = aw }
+                    if !nearh { s.win_h = ah }
+                    save_cfg(mut s)
+                }
+            } else {
+                s.sz_miss = 0u64
+            }
+            s.sz_seen_x = s.win_x
+            s.sz_seen_y = s.win_y
+            s.sz_seen_w = s.win_w
+            s.sz_seen_h = s.win_h
+        }
+    }
+    if s.pending_focus && !s.hidden {
+        s.pending_focus = false
+        devmon.win.window_restore()
+    }
+}
+
+priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, devmon.win.WinMetrics, std.sys.Env, std.sys.Net, std.sys.Dns } {
+    match move msg {
+        .Noop => {}
+        .Tick => {
+            sample_all(mut s)
+            fit_compact(mut s)
+            net_sync(mut s)
+            net_begin_due(mut s)
+            ssh_sync(mut s)
+            ssh_begin_due(mut s)
+        }
+        .Refresh => {
+            sample_all(mut s)
+            fit_compact(mut s)
+            net_sync(mut s)
+            net_kick(mut s)
+            net_begin_due(mut s)
+            ssh_sync(mut s)
+            ssh_kick(mut s)
+            ssh_begin_due(mut s)
+        }
+        .CardRefresh { ix } => {
+            s.menu_ix = -1
+            if ix == 0u64 {
+                sample_all(mut s)
+                fit_compact(mut s)
+            }
+            if ix < s.devices.len() {
+                let id = s.devices[ix].source.id.clone()
+                for i in 0..s.net.len() {
+                    if s.net[i].id == id { s.net[i].next_ms = 0u64 }
+                }
+                net_begin_due(mut s)
+                for i in 0..s.ssh.len() {
+                    if s.ssh[i].id == id { s.ssh[i].next_ms = 0u64 }
+                }
+                ssh_begin_due(mut s)
+            }
+        }
+        .NetPump => {
+            net_pump(mut s)
+            ssh_pump(mut s)
+            speed_pump(mut s)
+        }
+        .ToggleDetails { ix } => {
+            if ix < s.devices.len() {
+                s.devices[ix].details_open = !s.devices[ix].details_open
+            }
+            fit_compact(mut s)
+        }
+        .SpeedTest => {
+            s.menu_ix = -1
+            if !s.speed_running && !devmon.speed.running(s.speed_job) {
+                s.speed_running = true
+                s.speed_text = .None
+                s.speed_error = .None
+                devmon.speed.start(mut s.speed_job, clock_ms(s))
+                speed_collect(mut s)
+            }
+        }
+        .OpenMenu { ix } => {
+            let target = ix.to_i64()
+            if s.menu_ix == target { s.menu_ix = -1 } else { s.menu_ix = target }
+            s.range_ix = -1
+            s.dev_menu_open = false
+        }
+        .OpenRangeMenu { ix } => {
+            let target = ix.to_i64()
+            if s.range_ix == target { s.range_ix = -1 } else { s.range_ix = target }
+            s.menu_ix = -1
+            s.dev_menu_open = false
+        }
+        .CloseMenus => {
+            s.menu_ix = -1
+            s.range_ix = -1
+            s.dev_menu_open = false
+        }
+        .ToggleDeviceMenu => {
+            s.dev_menu_open = !s.dev_menu_open
+            s.menu_ix = -1
+            s.range_ix = -1
+        }
+        .SelectDevice { ix } => {
+            s.dev_menu_open = false
+            if ix < s.devices.len() {
+                s.cfg.selected = ix
+                save_cfg(mut s)
+                fit_compact(mut s)
+            }
+        }
+        .OpenAddDevice => {
+            s.dev_menu_open = false
+            devmon.app.form.open_add(mut s)
+        }
+        .Esc => {
+            // Escape closes the top-most layer, like the original: the form
+            // sits on the processes dialog, which sits on settings and the
+            // layout editor. Text focus alone never swallows the key.
+            if s.proc_menu_on {
+                s.proc_menu_on = false
+            } else if s.menu_ix >= 0 || s.range_ix >= 0 || s.dev_menu_open {
+                s.menu_ix = -1
+                s.range_ix = -1
+                s.dev_menu_open = false
+            } else if s.form_ix != -2 {
+                s.form_ix = -2
+                s.focus_id = 0
+            } else if s.processes_ix >= 0 {
+                s.processes_ix = -1
+                s.proc_menu_on = false
+                s.proc_pending = false
+                s.focus_id = 0
+            } else if s.settings_open {
+                s.settings_open = false
+                s.focus_id = 0
+            } else if s.layout_edit {
+                s.focus_id = 0
+                close_editor(mut s)
+            } else if s.focus_id != 0 {
+                s.focus_id = 0
+            }
+        }
+        .Seg { kind, value } => {
+            if kind == 0u8 {
+                s.cfg.units = if value == 0u8 { .Celsius } else { .Fahrenheit }
+                save_cfg(mut s)
+            } else if kind == 1u8 {
+                s.cfg.range = if value == 0u8 { .Min10 } else if value == 1u8 { .Hour } else { .SixHours }
+                save_cfg(mut s)
+            } else if kind == 2u8 {
+                s.cfg.language = if value == 0u8 { .English } else { .Spanish }
+                save_cfg(mut s)
+            } else if kind == 3u8 {
+                s.proc_sort = value
+                s.proc_scroll = 0.0
+            } else {
+                s.form.kind = value
+                s.form.test_result = .None
+            }
+        }
+        .ToggleOnTop => {
+            s.cfg.always_on_top = !s.cfg.always_on_top
+            devmon.win.set_topmost(s.cfg.always_on_top)
+            save_cfg(mut s)
+        }
+        .ToggleCompactCfg => {
+            s.settings_open = false
+            switch_compact(mut s)
+        }
+        .CloseSettings => {
+            s.settings_open = false
+        }
+        .SettingsAdd => {
+            s.settings_open = false
+            devmon.app.form.open_add(mut s)
+        }
+        .SettingsEdit { ix } => {
+            s.settings_open = false
+            devmon.app.form.open_edit(mut s, ix)
+        }
+        .SettingsRemove { ix } => {
+            if ix > 0u64 && ix < s.cfg.sources.len() && ix < s.devices.len() {
+                try { let _ = s.cfg.sources.remove(ix)? } catch { std.NotFound { .. } => () }
+                try { let _ = s.devices.remove(ix)? } catch { std.NotFound { .. } => () }
+                if s.cfg.selected >= s.devices.len() && s.cfg.selected > 0 {
+                    s.cfg.selected -= 1
+                }
+                save_cfg(mut s)
+                net_sync(mut s)
+                ssh_sync(mut s)
+            }
+        }
+        .SettingsLayout => {
+            open_editor(mut s)
+        }
+        .SettingsScroll { dy } => {
+            let v = s.settings_scroll + dy
+            let mx = devmon.app.settings.max_scroll(s)
+            s.settings_scroll = std.num.clamp(v, 0.0, mx)
+        }
+        .PollDrag { kind, dx } => {
+            if kind == 0u8 {
+                s.poll_start = s.cfg.poll_secs.to_f32()
+            } else if kind == 1u8 {
+                let raw = s.poll_start + dx * 0.2
+                let n = std.f32.round(raw).to_i64()
+                if n < 1 { n = 1 }
+                if n > 30 { n = 30 }
+                s.cfg.poll_secs = n.to_u64()
+                save_cfg(mut s)
+                net_sync(mut s)
+                ssh_sync(mut s)
+            }
+        }
+        .CloseTopModal => {
+            if s.form_ix != -2 {
+                s.form_ix = -2
+                s.focus_id = 0
+            } else if s.processes_ix >= 0 {
+                s.processes_ix = -1
+                s.proc_menu_on = false
+                s.proc_pending = false
+                s.focus_id = 0
+            } else if s.settings_open {
+                s.settings_open = false
+            }
+        }
+        .LayoutToggle { ix } => {
+            if ix < devmon.app.editor.entry_count() {
+                let key = devmon.app.editor.entry_key(ix)
+                let now = s.cfg.layout.shows(key)
+                s.cfg.layout.set_shown(key, !now)
+                save_cfg(mut s)
+            }
+        }
+        .LayoutScroll { dy } => {
+            let v = s.layout_scroll + dy
+            let mx = devmon.app.editor.max_scroll(s)
+            s.layout_scroll = std.num.clamp(v, 0.0, mx)
+        }
+        .LayoutRestore => {
+            s.cfg.layout = devmon.config.Layout.new()
+            save_cfg(mut s)
+        }
+        .CloseLayout => {
+            close_editor(mut s)
+        }
+        .FocusField { id } => {
+            s.focus_id = id
+            if id >= 1 && id <= 17 {
+                let key = devmon.app.editor.entry_key((id - 1).to_u64())
+                s.text_buf = s.cfg.layout.label(key, "")
+            } else if id == 900 {
+                s.text_buf = s.proc_search.clone()
+            } else if id >= 100 && id <= 105 {
+                s.text_buf = devmon.app.form.field_value(s, id)
+            }
+        }
+        .FieldText { text } => {
+            if s.focus_id >= 100 && s.focus_id <= 105 {
+                s.text_buf.push(text)
+                devmon.app.form.set_field(mut s, s.focus_id, s.text_buf.clone())
+            } else if s.focus_id == 900 {
+                s.proc_search.push(text)
+            } else if s.focus_id >= 1 && s.focus_id <= 17 {
+                s.text_buf.push(text)
+                let key = devmon.app.editor.entry_key((s.focus_id - 1).to_u64())
+                s.cfg.layout.set_label(key, s.text_buf.clone())
+                save_cfg(mut s)
+            }
+        }
+        .FieldBackspace => {
+            if s.focus_id >= 100 && s.focus_id <= 105 {
+                let cur = s.text_buf.clone()
+                let n = cur.len()
+                if n > 0 {
+                    let cut = prev_boundary(cur)
+                    let piece = cur[0..cut].clone()
+                    s.text_buf = move piece
+                    devmon.app.form.set_field(mut s, s.focus_id, s.text_buf.clone())
+                }
+            } else if s.focus_id == 900 {
+                let cur = s.proc_search.clone()
+                if cur.len() > 0 {
+                    let cut = prev_boundary(cur)
+                    let piece = cur[0..cut].clone()
+                    s.proc_search = move piece
+                }
+            } else if s.focus_id >= 1 && s.focus_id <= 17 {
+                let cur = s.text_buf.clone()
+                let n = cur.len()
+                if n > 0 {
+                    let cut = prev_boundary(cur)
+                    let piece = cur[0..cut].clone()
+                    s.text_buf = move piece
+                    let key = devmon.app.editor.entry_key((s.focus_id - 1).to_u64())
+                    s.cfg.layout.set_label(key, s.text_buf.clone())
+                    save_cfg(mut s)
+                }
+            }
+        }
+        .FieldDone => {
+            s.focus_id = 0
+        }
+        .ProcAsc => {
+            s.proc_asc = !s.proc_asc
+            s.proc_scroll = 0.0
+        }
+        .ProcGrouped => {
+            s.proc_grouped = !s.proc_grouped
+            s.proc_scroll = 0.0
+        }
+        .ProcClearSearch => {
+            s.proc_search = ""
+            s.proc_scroll = 0.0
+        }
+        .ProcScroll { dy } => {
+            let v = s.proc_scroll + dy
+            let mx = devmon.app.processes.max_scroll(s)
+            s.proc_scroll = std.num.clamp(v, 0.0, mx)
+        }
+        .ProcClose => {
+            s.processes_ix = -1
+            s.proc_menu_on = false
+            s.proc_pending = false
+            s.focus_id = 0
+        }
+        .ProcMenu { ix, x, y } => {
+            let r = devmon.app.processes.pick(s, ix)
+            s.proc_menu_title = devmon.app.processes.window_title(r)
+            s.proc_menu_pids = r.pids.clone()
+            s.proc_menu_exe = match r.exe.clone() {
+                .Some(p) => p.clone()
+                .None => ""
+            }
+            s.proc_menu_protected = devmon.app.processes.protected(r.name)
+            s.proc_menu_x = x
+            s.proc_menu_y = y
+            s.proc_menu_on = true
+        }
+        .ProcMenuClose => {
+            s.proc_menu_on = false
+        }
+        .ProcAskKill => {
+            s.proc_menu_on = false
+            if !s.proc_menu_protected {
+                s.proc_pending = true
+                s.proc_pending_name = s.proc_menu_title.clone()
+                s.proc_pending_pids = s.proc_menu_pids.clone()
+            }
+        }
+        .ProcCancelKill => {
+            s.proc_pending = false
+        }
+        .ProcReveal => {
+            s.proc_menu_on = false
+            let path = s.proc_menu_exe.clone()
+            if path.len() > 0 {
+                let cmd = std.sys.command("explorer.exe")
+                std.sys.arg(mut cmd, "/select,${path}")
+                try { let _ = std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } => (), std.sys.Nonzero { .. } => () }
+            }
+        }
+        .ProcConfirmKill => {
+            let lang = s.cfg.language
+            let failed: u64 = 0
+            let total = s.proc_pending_pids.len()
+            for pid in s.proc_pending_pids {
+                let cmd = std.sys.command("taskkill")
+                std.sys.arg(mut cmd, "/PID")
+                std.sys.arg(mut cmd, "${pid}")
+                std.sys.arg(mut cmd, "/T")
+                std.sys.arg(mut cmd, "/F")
+                let ok = try { let _ = std.sys.Process.run(cmd)?; true } catch { std.sys.IoError { .. } => false, std.sys.Nonzero { .. } => false }
+                if !ok { failed += 1u64 }
+            }
+            let st = if failed == 0u64 {
+                devmon.text.ended(lang, total)
+            } else if failed == total {
+                devmon.text.t(lang, "Access denied: try running the widget as administrator")
+            } else {
+                devmon.text.some_failed(lang, failed, total)
+            }
+            s.proc_status = .Some(st)
+            s.proc_pending = false
+            sample_all(mut s)
+        }
+        .FormCancel => {
+            s.form_ix = -2
+            s.focus_id = 0
+        }
+        .FormScroll { dy } => {
+            let v = s.form_scroll + dy
+            let mx = devmon.app.form.max_scroll(s)
+            s.form_scroll = std.num.clamp(v, 0.0, mx)
+        }
+        .FormCopy => {
+            let cmd = devmon.app.form.install_command(s.form)
+            let _ = devmon.win.clipboard_set(cmd)
+        }
+        .FormTest => {
+            let lang = s.cfg.language
+            let (src, err) = devmon.app.form.build(s)
+            if err.len() > 0 {
+                s.form.error = .Some(err)
+            } else {
+                s.form.error = .None
+                let (ok, text) = devmon.app.form.test_source(src, lang)
+                s.form.test_ok = ok
+                s.form.test_result = .Some(text)
+            }
+        }
+        .FormSave => {
+            let (src, err) = devmon.app.form.build(s)
+            if err.len() > 0 {
+                s.form.error = .Some(err)
+            } else {
+                let id = src.id.clone()
+                let found: i64 = -1
+                let i: u64 = 0
+                while i < s.cfg.sources.len() {
+                    if s.cfg.sources[i].id == id { found = i.to_i64() }
+                    i += 1u64
+                }
+                if found >= 0 {
+                    let at = found.to_u64()
+                    if at < s.devices.len() {
+                        s.devices[at].source = src.clone()
+                    }
+                    s.cfg.sources[at] = src
+                } else {
+                    s.devices.push(devmon.state.DeviceState.new(src.clone()))
+                    s.cfg.sources.push(src)
+                }
+                let sel: u64 = 0
+                let k: u64 = 0
+                while k < s.cfg.sources.len() {
+                    if s.cfg.sources[k].id == id { sel = k }
+                    k += 1u64
+                }
+                s.cfg.selected = sel
+                save_cfg(mut s)
+                s.form_ix = -2
+                s.focus_id = 0
+                sample_all(mut s)
+                fit_compact(mut s)
+                net_sync(mut s)
+                net_begin_due(mut s)
+                ssh_sync(mut s)
+                ssh_begin_due(mut s)
+            }
+        }
+        .SetRange { range } => {
+            s.cfg.range = range
+            s.range_ix = -1
+            save_cfg(mut s)
+        }
+        .OpenProcesses { ix } => {
+            s.menu_ix = -1
+            s.range_ix = -1
+            s.processes_ix = ix.to_i64()
+            s.proc_scroll = 0.0
+            s.proc_pending = false
+            s.proc_menu_on = false
+            s.proc_status = .None
+            s.focus_id = 0
+        }
+        .OpenSettings => {
+            s.menu_ix = -1
+            s.range_ix = -1
+            s.settings_open = true
+        }
+        .OpenLayout => {
+            s.menu_ix = -1
+            open_editor(mut s)
+        }
+        .OpenAdd => {
+            devmon.app.form.open_add(mut s)
+        }
+        .OpenEdit { ix } => {
+            s.menu_ix = -1
+            devmon.app.form.open_edit(mut s, ix)
+        }
+        .RemoveDevice { ix } => {
+            s.menu_ix = -1
+            if ix > 0u64 && ix < s.devices.len() {
+                try { let _ = s.cfg.sources.remove(ix)? } catch { std.NotFound { .. } => () }
+                try { let _ = s.devices.remove(ix)? } catch { std.NotFound { .. } => () }
+                if s.cfg.selected >= s.devices.len() && s.cfg.selected > 0 {
+                    s.cfg.selected -= 1
+                }
+                save_cfg(mut s)
+                net_sync(mut s)
+                ssh_sync(mut s)
+            }
+        }
+        .ToggleCompact => {
+            switch_compact(mut s)
+        }
+        .Drag { kind, dx, dy } => {
+            if kind == 0u8 {
+                s.drag_x = s.win_x
+                s.drag_y = s.win_y
+            } else if kind == 1u8 {
+                s.win_x = s.drag_x + dx
+                s.win_y = s.drag_y + dy
+            } else if kind == 2u8 {
+                save_cfg(mut s)
+            }
+        }
+        .DoubleClick => {
+            switch_compact(mut s)
+        }
+        .WinClose => {
+            save_cfg(mut s)
+            if s.tray_ready {
+                s.hidden = true
+            } else {
+                cmds.quit()
+            }
+        }
+        .WinMinimize => {
+            devmon.win.window_minimize()
+        }
+        .TrayPoll => {
+            poll_tray(mut s, mut cmds)
+        }
+        .ChartHover { ix, x, y } => {
+            s.chart_hover_ix = ix.to_i64()
+            s.chart_hx = x
+            s.chart_hy = y
+        }
+        .ChartLeave { ix } => {
+            if s.chart_hover_ix == ix.to_i64() {
+                s.chart_hover_ix = -1
+            }
+        }
+        .Quit => {
+            save_cfg(mut s)
+            cmds.quit()
+        }
+    }
+}
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host } {
+    provide { ui.WindowHost, std.sys.Host, devmon.win.WinMetrics } {
+        // A second launch (double click on the shortcut) only wakes the window
+        // that is already running, hidden in the notification area.
+        let base = devmon.config.config_dir()
+        let _ = try { std.sys.Fs.make_dir_all(base)? } catch { std.sys.IoError { .. } => () }
+        let claim = devmon.win.instance_claim(std.path.join(base, "instance.lock"))
+        if claim == 0 {
+            devmon.win.show_flag_write(std.path.join(base, "show.flag"))
+            return 0u8
+        }
+        devmon.win.tray_start()
         let cfg = devmon.config.Config.load()
-        let collector = devmon.collect.Collector.new()
-        let state = State {
-            lang: cfg.language
-            units: cfg.units
-            expanded: false
-            layout: cfg.layout
-            collector
+        let state = State { cfg }
+        state.start_ns = std.sys.Clock.now()
+        // Devices mirror the configured sources.
+        for src in state.cfg.sources {
+            state.devices.push(devmon.state.DeviceState.new(src))
+        }
+        // Window geometry: saved bounds, or the default for the mode.
+        match state.cfg.window {
+            .Some(ws) => {
+                state.win_x = ws.x
+                state.win_y = ws.y
+                state.win_w = ws.width
+                state.win_h = ws.height
+            }
+            .None => {
+                if state.cfg.compact {
+                    state.win_w = COMPACT_W
+                    state.win_h = COMPACT_H
+                } else {
+                    state.win_w = EXPANDED_W
+                    state.win_h = EXPANDED_H
+                }
+            }
         }
         // First sample primes the counters; the second one has real deltas.
-        refresh(mut state)
+        sample_all(mut state)
         std.sys.Clock.sleep(std.time.nanos(200_000_000))
-        refresh(mut state)
-        ui.app.run("Device Monitor", 400.0, 620.0, state, draw, { mut s, move msg, mut cmds =>
-            apply(mut s, move msg)
-            cmds.after(std.time.nanos(2_000_000_000), Msg.Refresh)
-        })
+        sample_all(mut state)
+        net_sync(mut state)
+        net_begin_due(mut state)
+        ssh_sync(mut state)
+        ssh_begin_due(mut state)
+        let r = ui.app.Runner.open<Win, Msg>()
+        defer r.close()
+        while r.next(mut state, shell, draw, update) {
+        }
+        0u8
     }
+}
+
+priv fn prev_boundary(text: str) -> u64 {
+    let n = text.len()
+    if n == 0 { return 0u64 }
+    let i = n - 1u64
+    while i > 0u64 && (text.byte(i) & 0xC0u8) == 0x80u8 {
+        i -= 1u64
+    }
+    i
 }

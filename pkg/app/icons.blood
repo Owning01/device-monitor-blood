@@ -1,0 +1,191 @@
+namespace devmon.app.icons
+
+// Vector icons drawn with canvas strokes, ported from the Rust widget's
+// icon.rs: the window ships without image assets and stays sharp at every DPI.
+
+@derive(Copy, Eq)
+pub enum Icon {
+    Logo
+    Plus
+    Gear
+    Expand
+    Collapse
+    Close
+    Minus
+    ChevronDown
+    Dots
+    Refresh
+    Check
+    List
+    Search
+    ArrowRight
+    ChevronLeft
+    ChevronRight
+}
+
+priv const TAU: f32 = 6.2831855
+priv const PI: f32 = 3.1415927
+
+priv fn st(ink: ui.Color, w: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width: w, ink: ink, caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle.plain(ink) }
+}
+
+priv fn line(mut c: ui.canvas.Ctx, x1: f32, y1: f32, x2: f32, y2: f32, s: ui.canvas.StrokeStyle) {
+    c.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x2, y2), s)
+}
+
+/// Small filled round dot.
+pub fn dot(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, ink: ui.Color) {
+    devmon.app.paint.disc(mut c, x, y, r, ink)
+}
+
+/// Stroked rounded rectangle (four lines and four corner arcs).
+pub fn rounded_stroke(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, s: ui.canvas.StrokeStyle) {
+    let rr = if r < 0.0 { 0.0 } else if r > (x1 - x0) * 0.5 { (x1 - x0) * 0.5 } else { r }
+    line(mut c, x0 + rr, y0, x1 - rr, y0, s)
+    line(mut c, x1, y0 + rr, x1, y1 - rr, s)
+    line(mut c, x1 - rr, y1, x0 + rr, y1, s)
+    line(mut c, x0, y1 - rr, x0, y0 + rr, s)
+    let tl = ui.canvas.Pt.new(x0 + rr, y0 + rr)
+    let tr = ui.canvas.Pt.new(x1 - rr, y0 + rr)
+    let br = ui.canvas.Pt.new(x1 - rr, y1 - rr)
+    let bl = ui.canvas.Pt.new(x0 + rr, y1 - rr)
+    c.arc(tl, rr, PI, PI * 1.5, s)
+    c.arc(tr, rr, PI * 1.5, TAU, s)
+    c.arc(br, rr, 0.0, PI * 0.5, s)
+    c.arc(bl, rr, PI * 0.5, PI, s)
+}
+
+/// Paints `icon` centered in the box (cx, cy) with the given size (the box side).
+pub fn paint_at(mut c: ui.canvas.Ctx, cx: f32, cy: f32, size: f32, icon: Icon, color: ui.Color, weight: f32) {
+    let s = size * 0.5
+    let ink = st(color, weight)
+    match icon {
+        .Logo => {
+            let x0 = cx - 0.86 * s
+            let y0 = cy - 0.70 * s
+            let x1 = cx + 0.86 * s
+            let y1 = cy + 0.38 * s
+            rounded_stroke(mut c, x0, y0, x1, y1, 0.16 * size, ink)
+            line(mut c, cx - 0.28 * s, cy + 0.38 * s, cx - 0.28 * s, cy + 0.62 * s, ink)
+            line(mut c, cx + 0.28 * s, cy + 0.38 * s, cx + 0.28 * s, cy + 0.62 * s, ink)
+            line(mut c, cx - 0.52 * s, cy + 0.66 * s, cx + 0.52 * s, cy + 0.66 * s, ink)
+            let hb = ui.canvas.StrokeStyle { width: weight * 0.9, ink: color, caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle.plain(color) }
+            line(mut c, cx - 0.60 * s, cy - 0.10 * s, cx - 0.28 * s, cy - 0.10 * s, hb)
+            line(mut c, cx - 0.28 * s, cy - 0.10 * s, cx - 0.12 * s, cy - 0.36 * s, hb)
+            line(mut c, cx - 0.12 * s, cy - 0.36 * s, cx + 0.10 * s, cy + 0.12 * s, hb)
+            line(mut c, cx + 0.10 * s, cy + 0.12 * s, cx + 0.26 * s, cy - 0.10 * s, hb)
+            line(mut c, cx + 0.26 * s, cy - 0.10 * s, cx + 0.60 * s, cy - 0.10 * s, hb)
+        }
+        .Plus => {
+            line(mut c, cx - 0.55 * s, cy, cx + 0.55 * s, cy, ink)
+            line(mut c, cx, cy - 0.55 * s, cx, cy + 0.55 * s, ink)
+        }
+        .Gear => {
+            let center = ui.canvas.Pt.new(cx, cy)
+            c.arc(center, 0.30 * size, 0.0, TAU, ink)
+            dot(mut c, cx, cy, 0.075 * size, color)
+            let i: u64 = 0
+            while i < 8 {
+                let a = i.to_f32() * TAU / 8.0
+                let cs = std.f32.cos(a)
+                let sn = std.f32.sin(a)
+                line(mut c, cx + cs * 0.44 * size, cy + sn * 0.44 * size, cx + cs * 0.62 * size, cy + sn * 0.62 * size, ink)
+                i += 1
+            }
+        }
+        .Expand => {
+            let d = 0.62 * size
+            let e = 0.12 * size
+            let signs: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0]
+            let k: u64 = 0
+            while k < 8 {
+                let sx = signs[k]
+                let sy = signs[k + 1]
+                let x = cx + sx * d
+                let y = cy + sy * d
+                line(mut c, x, y, x - sx * e, y, ink)
+                line(mut c, x, y, x, y - sy * e, ink)
+                k += 2
+            }
+        }
+        .Collapse => {
+            let d = 0.62 * size
+            let e = 0.22 * size
+            let signs: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0]
+            let k: u64 = 0
+            while k < 8 {
+                let sx = signs[k]
+                let sy = signs[k + 1]
+                let ix = cx + sx * e
+                let iy = cy + sy * e
+                line(mut c, ix, iy, ix + sx * 0.26 * size, iy, ink)
+                line(mut c, ix, iy, ix, iy + sy * 0.26 * size, ink)
+                line(mut c, cx + sx * d, cy + sy * d, cx + sx * (e + 0.22 * size), cy + sy * (e + 0.22 * size), ink)
+                k += 2
+            }
+        }
+        .Close => {
+            line(mut c, cx - 0.42 * s, cy - 0.42 * s, cx + 0.42 * s, cy + 0.42 * s, ink)
+            line(mut c, cx + 0.42 * s, cy - 0.42 * s, cx - 0.42 * s, cy + 0.42 * s, ink)
+        }
+        .Minus => line(mut c, cx - 0.45 * s, cy, cx + 0.45 * s, cy, ink),
+        .ChevronDown => {
+            line(mut c, cx - 0.36 * s, cy - 0.16 * s, cx, cy + 0.20 * s, ink)
+            line(mut c, cx, cy + 0.20 * s, cx + 0.36 * s, cy - 0.16 * s, ink)
+        }
+        .ChevronLeft => {
+            line(mut c, cx + 0.14 * s, cy - 0.36 * s, cx - 0.22 * s, cy, ink)
+            line(mut c, cx - 0.22 * s, cy, cx + 0.14 * s, cy + 0.36 * s, ink)
+        }
+        .ChevronRight => {
+            line(mut c, cx - 0.14 * s, cy - 0.36 * s, cx + 0.22 * s, cy, ink)
+            line(mut c, cx + 0.22 * s, cy, cx - 0.14 * s, cy + 0.36 * s, ink)
+        }
+        .Dots => {
+            let xs: [f32; 3] = [-0.42, 0.0, 0.42]
+            for x in xs {
+                dot(mut c, cx + x * s, cy, 0.085 * size, color)
+            }
+        }
+        .Refresh => {
+            let r = 0.50 * size
+            let start = -0.55 * TAU
+            let sweep = 0.78 * TAU
+            let center = ui.canvas.Pt.new(cx, cy)
+            c.arc(center, r, start, start + sweep, ink)
+            let ex = cx + std.f32.cos(start + sweep) * r
+            let ey = cy + std.f32.sin(start + sweep) * r
+            let tangent = start + sweep + PI * 0.5
+            let head = 0.24 * size
+            line(mut c, ex, ey, ex + std.f32.cos(tangent + 2.55) * head, ey + std.f32.sin(tangent + 2.55) * head, ink)
+            line(mut c, ex, ey, ex + std.f32.cos(tangent - 2.55) * head, ey + std.f32.sin(tangent - 2.55) * head, ink)
+        }
+        .Check => {
+            line(mut c, cx - 0.55 * s, cy + 0.02 * s, cx - 0.12 * s, cy + 0.45 * s, ink)
+            line(mut c, cx - 0.12 * s, cy + 0.45 * s, cx + 0.62 * s, cy - 0.45 * s, ink)
+        }
+        .List => {
+            let ys: [f32; 3] = [-0.46, 0.0, 0.46]
+            for y in ys {
+                dot(mut c, cx - 0.55 * s, cy + y * s, 0.11 * size, color)
+                line(mut c, cx - 0.24 * s, cy + y * s, cx + 0.62 * s, cy + y * s, ink)
+            }
+        }
+        .Search => {
+            let center = ui.canvas.Pt.new(cx - 0.12 * s, cy - 0.12 * s)
+            c.arc(center, 0.42 * s, 0.0, TAU, ink)
+            line(mut c, cx + 0.20 * s, cy + 0.20 * s, cx + 0.62 * s, cy + 0.62 * s, ink)
+        }
+        .ArrowRight => {
+            line(mut c, cx - 0.55 * s, cy, cx + 0.55 * s, cy, ink)
+            line(mut c, cx + 0.55 * s, cy, cx + 0.15 * s, cy - 0.40 * s, ink)
+            line(mut c, cx + 0.55 * s, cy, cx + 0.15 * s, cy + 0.40 * s, ink)
+        }
+    }
+}
+
+/// Paints `icon` centered inside a canvas box of `size` x `size`.
+pub fn paint(mut c: ui.canvas.Ctx, size: f32, icon: Icon, color: ui.Color, weight: f32) {
+    paint_at(mut c, size * 0.5, size * 0.5, size, icon, color, weight)
+}

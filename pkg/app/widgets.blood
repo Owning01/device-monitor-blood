@@ -1,0 +1,151 @@
+namespace devmon.app.widgets
+
+// Controls copied from the Rust widget toolkit (widgets.rs): buttons in four
+// kinds, the 38x22 switch and the segmented selector. All are 28pt tall except
+// the switch, with 8pt corners and 12pt labels.
+
+pub const BTN_H: f32 = 28.0
+
+pub fn btn_w(mut v: ui.View<devmon.app.Msg>, label: str) -> f32 {
+    v.measure_text(label, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 22.0
+}
+
+/// kind: 0 Normal, 1 Ghost, 2 Primary, 3 Danger
+pub fn button(mut v: ui.View<devmon.app.Msg>, key: str, x: f32, y: f32, w: f32, label: str, kind: u8, move msg: devmon.app.Msg) {
+    let plain = v.style(ui.Style.plain())
+    devmon.app.uix.box_at(mut v, key, x, y, w, BTN_H, plain, |mut _v| ())
+    v.on_click(move msg)
+    let hot = v.is_hovered(v.last_id())
+    let bg_c = if kind == 0u8 {
+        if hot { devmon.app.theme.hover() } else { devmon.app.theme.surface2() }
+    } else if kind == 1u8 {
+        if hot { devmon.app.theme.hover() } else { ui.Color.clear() }
+    } else if kind == 2u8 {
+        if hot { devmon.app.theme.accent() } else { ui.Color.srgb(130, 120, 209, 1.0) }
+    } else {
+        if hot { devmon.app.theme.close_red() } else { devmon.app.theme.surface2() }
+    }
+    let fg = if kind == 1u8 {
+        if hot { devmon.app.theme.text() } else { devmon.app.theme.text2() }
+    } else if kind == 2u8 {
+        ui.Color.srgb(255, 255, 255, 1.0)
+    } else {
+        devmon.app.theme.text()
+    }
+    let has_border = if kind == 1u8 || kind == 2u8 { false } else { !(kind == 3u8 && hot) }
+    let bgst = if has_border {
+        v.style(ui.Style.plain().with_bg(bg_c).with_radius(8.0).with_border(1.0, devmon.app.theme.border()))
+    } else {
+        v.style(ui.Style.plain().with_bg(bg_c).with_radius(8.0))
+    }
+    devmon.app.uix.rect_at(mut v, "${key}-bg", x, y, w, BTN_H, bgst)
+    devmon.app.uix.text_center_at(mut v, "${key}-tx", x + w * 0.5, y + 14.0, w, label, 12.0, ui.FACE_REGULAR, fg)
+}
+
+/// 38x22 iOS-style switch with the knob at the left (off, TEXT2) or right
+/// (on, white; track ACCENT instead of GRID).
+pub fn switch(mut v: ui.View<devmon.app.Msg>, key: str, x: f32, y: f32, on: bool, move msg: devmon.app.Msg) {
+    let plain = v.style(ui.Style.plain())
+    devmon.app.uix.box_at(mut v, key, x, y, 38.0, 22.0, plain, |mut _v| ())
+    v.on_click(move msg)
+    let track = if on { devmon.app.theme.accent() } else { devmon.app.theme.grid() }
+    let st = v.style(ui.Style.plain().with_bg(track).with_radius(11.0))
+    devmon.app.uix.rect_at(mut v, "${key}-tr", x, y, 38.0, 22.0, st)
+    let kx = if on { x + 27.0 } else { x + 11.0 }
+    let kc = if on { ui.Color.srgb(255, 255, 255, 1.0) } else { devmon.app.theme.text2() }
+    devmon.app.uix.canvas_at(mut v, "${key}-kn", x - 6.0, y, 50.0, 22.0, |mut c| {
+        devmon.app.paint.disc(mut c, kx - (x - 6.0), 11.0, 8.0, kc)
+    })
+}
+
+priv fn seg_cell(mut v: ui.View<devmon.app.Msg>, key: str, x: f32, y0: f32, w: f32, cy: f32, label: str, sel: bool, kind: u8, value: u8) {
+    let plain = v.style(ui.Style.plain())
+    devmon.app.uix.box_at(mut v, key, x, y0 + 1.0, w, 26.0, plain, |mut _v| ())
+    v.on_click(devmon.app.Msg.Seg { kind: kind, value: value })
+    if sel {
+        let hs = v.style(ui.Style.plain().with_bg(devmon.app.theme.hover()).with_radius(7.0))
+        devmon.app.uix.rect_at(mut v, "${key}-sel", x, y0 + 2.0, w, 24.0, hs)
+    }
+    let ink = if sel { devmon.app.theme.text() } else { devmon.app.theme.muted() }
+    devmon.app.uix.text_center_at(mut v, "${key}-t", x + w * 0.5, cy, w, label, 11.5, ui.FACE_REGULAR, ink)
+}
+
+pub fn seg_w2(mut v: ui.View<devmon.app.Msg>, a: str, b: str) -> f32 {
+    let font = ui.Font.sized(11.5, ui.FACE_REGULAR)
+    v.measure_text(a, font) + 20.0 + v.measure_text(b, font) + 20.0 + 2.0
+}
+
+pub fn segmented2(mut v: ui.View<devmon.app.Msg>, key: str, right: f32, cy: f32, a: str, b: str, selected: u64, kind: u8) {
+    let font = ui.Font.sized(11.5, ui.FACE_REGULAR)
+    let wa = v.measure_text(a, font) + 20.0
+    let wb = v.measure_text(b, font) + 20.0
+    let total = wa + wb + 2.0
+    let x0 = right - total
+    let y0 = cy - 14.0
+    let bgst = v.style(ui.Style.plain().with_bg(devmon.app.theme.surface2()).with_radius(8.0).with_border(1.0, devmon.app.theme.border()))
+    devmon.app.uix.rect_at(mut v, "${key}-bg", x0, y0, total, 28.0, bgst)
+    seg_cell(mut v, "${key}-c0", x0 + 1.0, y0, wa, cy, a, selected == 0u64, kind, 0u8)
+    seg_cell(mut v, "${key}-c1", x0 + 1.0 + wa, y0, wb, cy, b, selected == 1u64, kind, 1u8)
+}
+
+pub fn segmented3(mut v: ui.View<devmon.app.Msg>, key: str, right: f32, cy: f32, a: str, b: str, c: str, selected: u64, kind: u8) {
+    let font = ui.Font.sized(11.5, ui.FACE_REGULAR)
+    let wa = v.measure_text(a, font) + 20.0
+    let wb = v.measure_text(b, font) + 20.0
+    let wc = v.measure_text(c, font) + 20.0
+    let total = wa + wb + wc + 2.0
+    let x0 = right - total
+    let y0 = cy - 14.0
+    let bgst = v.style(ui.Style.plain().with_bg(devmon.app.theme.surface2()).with_radius(8.0).with_border(1.0, devmon.app.theme.border()))
+    devmon.app.uix.rect_at(mut v, "${key}-bg", x0, y0, total, 28.0, bgst)
+    seg_cell(mut v, "${key}-c0", x0 + 1.0, y0, wa, cy, a, selected == 0u64, kind, 0u8)
+    seg_cell(mut v, "${key}-c1", x0 + 1.0 + wa, y0, wb, cy, b, selected == 1u64, kind, 1u8)
+    seg_cell(mut v, "${key}-c2", x0 + 1.0 + wa + wb, y0, wc, cy, c, selected == 2u64, kind, 2u8)
+}
+
+/// 1pt hairline across [x, x + w] at y.
+pub fn hairline(mut v: ui.View<devmon.app.Msg>, key: str, x: f32, y: f32, w: f32) {
+    let st = v.style(ui.Style.plain().with_bg(devmon.app.theme.border()))
+    devmon.app.uix.rect_at(mut v, key, x, y, w, 1.0, st)
+}
+
+/// Dim layer over the whole window behind a modal dialog; a click anywhere
+/// on it sends Msg.CloseTopModal.
+pub fn modal_backdrop(mut v: ui.View<devmon.app.Msg>, win_w: f32, win_h: f32) {
+    let plain = v.style(ui.Style.plain())
+    devmon.app.uix.box_at(mut v, "modal-backdrop", 0.0, 0.0, win_w, win_h, plain, |mut _v| ())
+    v.on_click(devmon.app.Msg.CloseTopModal)
+    let dim = v.style(ui.Style.plain().with_bg(ui.Color.srgb(0, 0, 0, 0.392)))
+    devmon.app.uix.rect_at(mut v, "modal-dim", 0.0, 0.0, win_w, win_h, dim)
+}
+
+/// Modal panel: SURFACE1, 1pt white border, 14pt corners, children at (0, 0).
+/// A transparent hit box declared first swallows clicks on empty panel space so
+/// they do not fall through to the backdrop and close the dialog.
+pub fn modal_panel(mut v: ui.View<devmon.app.Msg>, key: str, x: f32, y: f32, w: f32, h: f32, body: |mut ui.View<devmon.app.Msg>| -> ()) {
+    let st = v.style(ui.Style.plain().with_bg(devmon.app.theme.surface1()).with_radius(14.0).with_border(1.0, devmon.app.theme.border()))
+    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.stack("m", ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: h }, style: st }, { mut v =>
+            let plain = v.style(ui.Style.plain())
+            devmon.app.uix.box_at(mut v, "swallow", 0.0, 0.0, w, h, plain, |mut _v| ())
+            v.on_click(devmon.app.Msg.Noop)
+            body(mut v)
+        })
+    })
+}
+
+pub fn close_button(mut v: ui.View<devmon.app.Msg>, key: str, x: f32, y: f32, size: f32, move msg: devmon.app.Msg) {
+    let plain = v.style(ui.Style.plain())
+    devmon.app.uix.box_at(mut v, key, x, y, size, size, plain, |mut _v| ())
+    v.on_click(move msg)
+    let hot = v.is_hovered(v.last_id())
+    if hot {
+        let hb = v.style(ui.Style.plain().with_bg(devmon.app.theme.close_red()).with_radius(7.0))
+        devmon.app.uix.rect_at(mut v, "${key}-bg", x, y, size, size, hb)
+    }
+    let sz = size * 0.40
+    let off = (size - sz) * 0.5
+    let ink = if hot { ui.Color.srgb(255, 255, 255, 1.0) } else { devmon.app.theme.muted() }
+    devmon.app.uix.icon_at(mut v, "${key}-ic", x + off, y + off, sz, .Close, ink, 1.6)
+}

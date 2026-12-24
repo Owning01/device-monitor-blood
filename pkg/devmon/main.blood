@@ -32,7 +32,7 @@ priv fn has_flag(args: Vec<str>, name: str) -> bool {
     false
 }
 
-priv fn take_snapshot(mut c: devmon.collect.Collector) -> devmon.model.Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn take_snapshot(mut c: devmon.collect.Collector) -> devmon.model.Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock, devmon.win.WinMetrics } {
     let _ = c.sample(now_ms())
     std.sys.Clock.sleep(std.time.nanos(250_000_000))
     c.sample(now_ms())
@@ -42,7 +42,7 @@ priv fn help_text() -> str {
     "Device Monitor (Blood)\n\n  devmon show [--expanded] [--lang es|en] [--units c|f]\n  devmon json\n  devmon serve [--port 7779] [--token T] [--once]\n  devmon llm [status|on|off]\n  devmon config\n  devmon version\n"
 }
 
-priv fn cmd_show(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+priv fn cmd_show(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, devmon.win.WinMetrics } {
     let cfg = devmon.config.Config.load()
     let lang: devmon.text.Language = match flag_value(args, "--lang") {
         .Some(v) if v == "en" || v == "english" => .English
@@ -64,7 +64,7 @@ priv fn cmd_show(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     0
 }
 
-priv fn cmd_json() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+priv fn cmd_json() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, devmon.win.WinMetrics } {
     let c = devmon.collect.Collector.new()
     let snap = take_snapshot(mut c)
     let json = std.json.encode(snap)
@@ -117,7 +117,7 @@ priv fn cmd_llm(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, st
     }
 }
 
-priv fn serve_loop(port: u16, token: str, max_requests: u64) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+priv fn serve_loop(port: u16, token: str, max_requests: u64) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, devmon.win.WinMetrics } {
     let listener = try { std.os.tcp_listen(0, port, 128)? } catch { std.os.Errno { .. } => return 1 }
     defer std.os.close_quiet(move listener)
     let c = devmon.collect.Collector.new()
@@ -142,7 +142,7 @@ priv fn serve_loop(port: u16, token: str, max_requests: u64) -> u8 needs { std.o
     0
 }
 
-priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, devmon.win.WinMetrics } {
     let port: u16 = match flag_value(args, "--port") {
         .Some(v) => std.u64.to_u16(std.num.parse_u64(v) ?? 7779u64)
         .None => 7779
@@ -159,7 +159,7 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     serve_loop(port, token, max_requests)
 }
 
-priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } {
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, devmon.win.WinMetrics } {
     let args = std.os.args()
     let cmd = if args.len() > 0 { args[0].clone() } else { "show" }
     match cmd {
@@ -185,7 +185,7 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, devmon.win.WinMetrics } {
         run()
     }
 }

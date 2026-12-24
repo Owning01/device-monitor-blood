@@ -1,0 +1,210 @@
+namespace devmon.app.popups
+
+// Popup menus copied from the Rust widget (egui Popup::menu): surface fill,
+// 1pt border, 6pt radius, shadow (0, 6) blur 18, 6pt inner margin, 26pt items
+// with 2pt spacing, right-side checks and separators. Every menu is anchored
+// bottom-start to its button and flips to the right edge when it would leave
+// the window, the same best-align rule egui applies.
+
+pub const GAP: f32 = 2.0
+pub const ITEM_H: f32 = 26.0
+pub const MARGIN: f32 = 6.0
+pub const SEP_H: f32 = 6.0
+pub const ANCHOR_GAP: f32 = 0.6
+
+pub fn local_menu_h(n_items: f32, n_seps: f32) -> f32 {
+    2.0 + MARGIN * 2.0 + n_items * ITEM_H + n_seps * SEP_H + (n_items + n_seps - 1.0) * GAP
+}
+
+/// Best position for a popup of size (w, h) anchored to (ax, ay, aw, ah):
+/// below-left first, then below-right, then above, clamped to the window.
+pub fn place(anchor: (f32, f32, f32, f32), w: f32, h: f32, win_w: f32, win_h: f32) -> (f32, f32) {
+    let (ax, ay, aw, ah) = anchor
+    let below = ay + ah + ANCHOR_GAP
+    let above = ay - h - ANCHOR_GAP
+    let left = ax
+    let right = ax + aw - w
+    let (x, y) = if below + h <= win_h - 2.0 && left + w <= win_w - 2.0 {
+        (left, below)
+    } else if below + h <= win_h - 2.0 && right >= 2.0 {
+        (right, below)
+    } else if above >= 2.0 && left + w <= win_w - 2.0 {
+        (left, above)
+    } else if above >= 2.0 && right >= 2.0 {
+        (right, above)
+    } else {
+        (left, below)
+    }
+    let cx = if x + w > win_w - 2.0 { win_w - 2.0 - w } else if x < 2.0 { 2.0 } else { x }
+    let cy = if y + h > win_h - 2.0 { win_h - 2.0 - h } else if y < 2.0 { 2.0 } else { y }
+    (cx, cy)
+}
+
+priv fn popup_style(mut v: ui.View<devmon.app.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(devmon.app.theme.surface1())
+        radius: 6.0
+        border_w: 1.0
+        border: .Some(devmon.app.theme.border())
+        shadow_blur: 18.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.588
+        ..ui.Style.plain()
+    })
+}
+
+/// Paints the popup frame at (x, y) with outer size (w, h); swallows clicks.
+priv fn frame(mut v: ui.View<devmon.app.Msg>, key: str, x: f32, y: f32, w: f32, h: f32) {
+    let st = popup_style(mut v)
+    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.col("pm", ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: h }, style: st }, |mut _v| ())
+    })
+    v.on_click(devmon.app.Msg.Noop)
+}
+
+/// One 26pt menu row: hover highlight inset 2pt, 12pt label at +26, optional
+/// check mark 11pt centered 14pt from the right edge.
+pub fn item(mut v: ui.View<devmon.app.Msg>, key: str, x: f32, y: f32, w: f32, label: str, checked: bool, move msg: devmon.app.Msg) {
+    let plain = v.style(ui.Style.plain())
+    devmon.app.uix.box_at(mut v, key, x, y, w, ITEM_H, plain, |mut _v| ())
+    v.on_click(move msg)
+    let hovered = v.is_hovered(v.last_id())
+    if hovered {
+        let hb = v.style(ui.Style.plain().with_bg(devmon.app.theme.hover()).with_radius(6.0))
+        devmon.app.uix.rect_at(mut v, "${key}-hv", x + 2.0, y, w - 4.0, ITEM_H, hb)
+    }
+    let ink = if hovered { devmon.app.theme.text() } else { devmon.app.theme.text2() }
+    devmon.app.uix.text_left_center(mut v, "${key}-tx", x + 26.0, y + 13.0, w - 28.0, label, 12.0, ui.FACE_REGULAR, ink)
+    if checked {
+        devmon.app.uix.icon_at(mut v, "${key}-ck", x + w - 14.0 - 5.5, y + 13.0 - 5.5, 11.0, .Check, devmon.app.theme.text(), 1.7)
+    }
+}
+
+/// 1pt hairline spanning the popup content width; a 6pt block with the line
+/// sitting 2.6pt into it, matching egui's separator spacing.
+priv fn separator(mut v: ui.View<devmon.app.Msg>, key: str, x: f32, y: f32, w: f32) {
+    let st = v.style(ui.Style.plain().with_bg(devmon.app.theme.border()))
+    devmon.app.uix.rect_at(mut v, key, x, y + 2.6, w, 1.0, st)
+}
+
+priv fn device_menu(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State) {
+    let n = s.devices.len().to_f32()
+    let mw = 190.0 + 14.0
+    let mh = local_menu_h(n + 1.0, 1.0)
+    let sw = s.win_w
+    let sel_w = sw - 159.0
+    let sel_anchor: (f32, f32, f32, f32) = (39.0, 7.0, sel_w, 30.0)
+    let (px, py) = place(sel_anchor, mw, mh, s.win_w, s.win_h)
+    frame(mut v, "dev-menu", px, py, mw, mh)
+    let ix0 = px + 7.0
+    let iw = 190.0
+    let lang = s.cfg.language
+    let y0 = py + 7.0
+    let y = y0
+    let cur = devmon.app.selected_index(s)
+    for i in 0..s.devices.len() {
+        let d = s.devices[i]
+        let nm = devmon.text.device_name(lang, d.display_name())
+        let dot = if d.online { "●" } else { "○" }
+        let label = "${dot}  ${nm}"
+        item(mut v, "dm-${i}", ix0, y, iw, label, i == cur, devmon.app.Msg.SelectDevice { ix: i })
+        y += ITEM_H + GAP
+    }
+    separator(mut v, "dm-sep", ix0, y + 0.0, iw)
+    y += SEP_H + GAP
+    let add_txt = devmon.text.t(lang, "Add device…")
+    let add_label = "  ${add_txt}"
+    item(mut v, "dm-add", ix0, y, iw, add_label, false, devmon.app.Msg.OpenAddDevice)
+}
+
+pub fn card_menu(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State, ix: u64) {
+    if ix >= s.devices.len() {
+        return
+    }
+    let dev = s.devices[ix]
+    let local = dev.source.is_local()
+    let lang = s.cfg.language
+    let n_items: f32 = if local { 5.0 } else { 6.0 }
+    let mw = 158.0 + 14.0
+    let mh = local_menu_h(n_items, 2.0)
+    let (cx, cy, cw): (f32, f32, f32) = if s.cfg.compact {
+        (10.0, devmon.app.HEADER_H + 2.0, devmon.app.content_base_w(s) - 20.0)
+    } else {
+        devmon.app.card_pos(s, ix)
+    }
+    let (ax, ay) = devmon.app.cardview.menu_anchor(cw)
+    let anchor: (f32, f32, f32, f32) = (cx + ax, cy + ay, 24.0, 24.0)
+    let (px, py) = place(anchor, mw, mh, s.win_w, s.win_h)
+    frame(mut v, "card-menu", px, py, mw, mh)
+    let ix0 = px + 7.0
+    let iw = 158.0
+    let y = py + 7.0
+    item(mut v, "mi-procs", ix0, y, iw, devmon.text.t(lang, "Processes…"), false, devmon.app.Msg.OpenProcesses { ix })
+    y += ITEM_H + GAP
+    if local {
+        item(mut v, "mi-speed", ix0, y, iw, devmon.text.t(lang, "Test network speed"), false, devmon.app.Msg.SpeedTest)
+        y += ITEM_H + GAP
+    }
+    item(mut v, "mi-layout", ix0, y, iw, devmon.text.t(lang, "Customize card…"), false, devmon.app.Msg.OpenLayout)
+    y += ITEM_H + GAP
+    separator(mut v, "mi-s1", ix0, y, iw)
+    y += SEP_H + GAP
+    item(mut v, "mi-refresh", ix0, y, iw, devmon.text.t(lang, "Refresh now"), false, devmon.app.Msg.CardRefresh { ix })
+    y += ITEM_H + GAP
+    separator(mut v, "mi-s2", ix0, y, iw)
+    y += SEP_H + GAP
+    if local {
+        item(mut v, "mi-settings", ix0, y, iw, devmon.text.t(lang, "Open settings…"), false, devmon.app.Msg.OpenSettings)
+    } else {
+        item(mut v, "mi-edit", ix0, y, iw, devmon.text.t(lang, "Edit device…"), false, devmon.app.Msg.OpenEdit { ix })
+        y += ITEM_H + GAP
+        item(mut v, "mi-remove", ix0, y, iw, devmon.text.t(lang, "Remove device"), false, devmon.app.Msg.RemoveDevice { ix })
+    }
+}
+
+pub fn range_menu(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State, ix: u64) {
+    if ix >= s.devices.len() {
+        return
+    }
+    let lang = s.cfg.language
+    let mw = 130.0 + 14.0
+    let mh = local_menu_h(3.0, 0.0)
+    let (cx, cy, cw): (f32, f32, f32) = if s.cfg.compact {
+        (10.0, devmon.app.HEADER_H + 2.0, devmon.app.content_base_w(s) - 20.0)
+    } else {
+        devmon.app.card_pos(s, ix)
+    }
+    let (rx, ry, rw, rh) = devmon.app.cardview.range_rect(s, ix, cw)
+    let anchor: (f32, f32, f32, f32) = (cx + rx, cy + ry, rw, rh)
+    let (px, py) = place(anchor, mw, mh, s.win_w, s.win_h)
+    frame(mut v, "range-menu", px, py, mw, mh)
+    let ix0 = px + 7.0
+    let iw = 130.0
+    let y = py + 7.0
+    let cur = s.cfg.range
+    item(mut v, "rg-10", ix0, y, iw, devmon.text.t(lang, "last 10 min"), cur == .Min10, devmon.app.Msg.SetRange { range: .Min10 })
+    y += ITEM_H + GAP
+    item(mut v, "rg-60", ix0, y, iw, devmon.text.t(lang, "last 60 min"), cur == .Hour, devmon.app.Msg.SetRange { range: .Hour })
+    y += ITEM_H + GAP
+    item(mut v, "rg-6h", ix0, y, iw, devmon.text.t(lang, "last 6 hours"), cur == .SixHours, devmon.app.Msg.SetRange { range: .SixHours })
+}
+
+pub fn draw(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State) {
+    if s.menu_ix >= 0 || s.range_ix >= 0 || s.dev_menu_open {
+        let plain = v.style(ui.Style.plain())
+        let bw = s.win_w
+        let bh = s.win_h
+        devmon.app.uix.box_at(mut v, "menu-backdrop", 0.0, 0.0, bw, bh, plain, |mut _v| ())
+        v.on_click(devmon.app.Msg.CloseMenus)
+    }
+    if s.dev_menu_open {
+        device_menu(mut v, s)
+    }
+    if s.menu_ix >= 0 {
+        card_menu(mut v, s, s.menu_ix.to_u64())
+    }
+    if s.range_ix >= 0 {
+        range_menu(mut v, s, s.range_ix.to_u64())
+    }
+}

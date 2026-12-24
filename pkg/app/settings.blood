@@ -1,0 +1,202 @@
+namespace devmon.app.settings
+
+// The Settings dialog (app.rs settings_modal): a centered 14pt-cornered panel
+// with the header, seven setting rows, the scrollable device list and the
+// footer with the config path and the Done button.
+
+pub const CONTENT_MAX: f32 = 500.0
+pub const MARGIN: f32 = 21.0
+pub const ROW0: f32 = 3.2
+pub const PITCH: f32 = 52.0
+pub const SCROLL_TOP: f32 = 108.0
+
+pub fn panel_w(win_w: f32) -> f32 {
+    std.num.clamp(win_w - 48.0, 300.0, 500.0) + 42.0
+}
+
+pub fn scroll_h(win_h: f32) -> f32 {
+    std.num.clamp(win_h - 220.0, 240.0, 560.0)
+}
+
+/// Total height of the scrolling content (rows + devices) in modal points.
+pub fn content_h(s: devmon.app.State) -> f32 {
+    let n = s.devices.len().to_f32()
+    let h = 431.2 + n * 48.6
+    if n == 1.0 {
+        h += 4.0 + 14.63
+    }
+    h + 6.0
+}
+
+pub fn max_scroll(s: devmon.app.State) -> f32 {
+    let vh = scroll_h(s.win_h)
+    let ch = content_h(s)
+    if ch > vh { ch - vh } else { 0.0 }
+}
+
+pub fn draw(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State) needs { std.sys.Env } {
+    let win_w = s.win_w
+    let win_h = s.win_h
+    let path = devmon.config.Config.path()
+    devmon.app.widgets.modal_backdrop(mut v, win_w, win_h)
+    let mw = panel_w(win_w)
+    let sh = scroll_h(win_h)
+    let mh = sh + 193.6
+    let mx = (win_w - mw) * 0.5
+    let my = (win_h - mh) * 0.5
+    devmon.app.widgets.modal_panel(mut v, "settings-modal", mx, my, mw, mh, { mut v =>
+        body(mut v, s, mw, sh, path)
+    })
+}
+
+priv fn row_labels(mut v: ui.View<devmon.app.Msg>, key: str, x: f32, top: f32, w: f32, title: str, hint: str) {
+    devmon.app.uix.text_left_center(mut v, "${key}-ttl", x, top + 5.0 + 8.31, w, title, 12.5, ui.FACE_SEMIBOLD, devmon.app.theme.text())
+    devmon.app.uix.text_left_center(mut v, "${key}-hnt", x, top + 23.0 + 6.98, w, hint, 10.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+}
+
+priv fn body(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State, mw: f32, sh: f32, path: str) {
+    let lang = s.cfg.language
+    let inner_w = mw - 42.0
+    let right = mw - 21.0
+    // header
+    devmon.app.uix.text_left_center(mut v, "set-title", 21.0, 34.2, 320.0, devmon.text.t(lang, "Settings"), 16.0, ui.FACE_SEMIBOLD, devmon.app.theme.text())
+    devmon.app.widgets.close_button(mut v, "set-close", right - 24.0, 21.0, 24.0, devmon.app.Msg.CloseSettings)
+    devmon.app.uix.text_left_center(mut v, "set-sub", 21.0, 70.3, inner_w, devmon.text.t(lang, "Device Monitor for Windows and Linux"), 11.0, ui.FACE_REGULAR, devmon.app.theme.muted())
+    devmon.app.widgets.hairline(mut v, "set-sep1", 21.0, 96.0, inner_w)
+
+    // scrollable middle: a native scroll column (wheel, clipping and offset live in the engine)
+    let pad = ui.Insets { left: 21.0, top: SCROLL_TOP, right: 0.0, bottom: 0.0 }
+    v.col("set-scroll-wrap", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.scroll("set-scroll", ui.Box { w: ui.Sizing.Fixed { pt: inner_w }, h: ui.Sizing.Fixed { pt: sh } }, { mut v =>
+            v.stack("set-inner", ui.Box { w: ui.Sizing.Fixed { pt: inner_w }, h: ui.Sizing.Fixed { pt: content_h(s) } }, { mut v =>
+                scroll_body(mut v, s, inner_w)
+            })
+        })
+    })
+
+    // footer
+    let sep3 = SCROLL_TOP + sh + 18.4
+    devmon.app.widgets.hairline(mut v, "set-sep3", 21.0, sep3, inner_w)
+    let done_lbl = devmon.text.t(lang, "Done")
+    let dw = devmon.app.widgets.btn_w(mut v, done_lbl)
+    devmon.app.widgets.button(mut v, "set-done", right - dw, sep3 + 19.2, dw, done_lbl, 2u8, devmon.app.Msg.CloseSettings)
+    devmon.app.uix.text_left_center(mut v, "set-path", 21.0, sep3 + 33.2, inner_w - dw - 12.0, path, 9.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+}
+
+priv fn scroll_body(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State, cw: f32) {
+    let lang = s.cfg.language
+    let y0 = ROW0
+
+    // 0 Units
+    let ry = y0
+    row_labels(mut v, "row-units", 0.0, ry, cw - 140.0, devmon.text.t(lang, "Units"), devmon.text.t(lang, "Temperature scale"))
+    let u_sel: u64 = match s.cfg.units {
+        .Celsius => 0u64
+        .Fahrenheit => 1u64
+    }
+    devmon.app.widgets.segmented2(mut v, "seg-units", cw, ry + 22.0, "°C", "°F", u_sel, 0u8)
+
+    // 1 Chart range
+    let ry1 = y0 + PITCH
+    row_labels(mut v, "row-range", 0.0, ry1, cw - 200.0, devmon.text.t(lang, "Chart range"), devmon.text.t(lang, "History kept per device"))
+    let r_sel: u64 = match s.cfg.range {
+        .Min10 => 0u64
+        .Hour => 1u64
+        .SixHours => 2u64
+    }
+    devmon.app.widgets.segmented3(mut v, "seg-range", cw, ry1 + 22.0, "10 min", "60 min", "6 h", r_sel, 1u8)
+
+    // 2 Refresh interval (drag to change, 0.2 per point, 1..30 s)
+    let ry2 = y0 + PITCH * 2.0
+    row_labels(mut v, "row-poll", 0.0, ry2, cw - 90.0, devmon.text.t(lang, "Refresh interval"), devmon.text.t(lang, "Remote devices use this value"))
+    let plabel = "${s.cfg.poll_secs}.0 s"
+    let pw = v.measure_text(plabel, ui.Font.sized(12.5, ui.FACE_REGULAR)) + 20.0
+    let px = cw - pw
+    let py = ry2 + 8.0
+    let plain = v.style(ui.Style.plain())
+    devmon.app.uix.drag_box(mut v, "poll-box", px, py, pw, 28.0, plain, |ev| {
+        let kind: u8 = match ev.kind {
+            .Start => 0u8
+            .Move => 1u8
+            .End => 2u8
+            .Cancel => 3u8
+        }
+        .Some(devmon.app.Msg.PollDrag { kind: kind, dx: ev.dx })
+    })
+    let pst = v.style(ui.Style.plain().with_bg(devmon.app.theme.surface2()).with_radius(8.0).with_border(1.0, devmon.app.theme.border()))
+    devmon.app.uix.rect_at(mut v, "poll-bg", px, py, pw, 28.0, pst)
+    devmon.app.uix.text_center_at(mut v, "poll-tx", px + pw * 0.5, ry2 + 22.0, pw, plabel, 12.5, ui.FACE_REGULAR, devmon.app.theme.text())
+
+    // 3 Always on top
+    let ry3 = y0 + PITCH * 3.0
+    row_labels(mut v, "row-top", 0.0, ry3, cw - 90.0, devmon.text.t(lang, "Always on top"), devmon.text.t(lang, "Keep the widget above other windows"))
+    devmon.app.widgets.switch(mut v, "sw-top", cw - 38.0, ry3 + 11.0, s.cfg.always_on_top, devmon.app.Msg.ToggleOnTop)
+
+    // 4 Compact widget
+    let ry4 = y0 + PITCH * 4.0
+    row_labels(mut v, "row-compact", 0.0, ry4, cw - 90.0, devmon.text.t(lang, "Compact widget"), devmon.text.t(lang, "One card at a time"))
+    devmon.app.widgets.switch(mut v, "sw-compact", cw - 38.0, ry4 + 11.0, s.cfg.compact, devmon.app.Msg.ToggleCompactCfg)
+
+    // 5 Card layout
+    let ry5 = y0 + PITCH * 5.0
+    row_labels(mut v, "row-layout", 0.0, ry5, cw - 140.0, devmon.text.t(lang, "Card layout"), devmon.text.t(lang, "Hide or rename anything on the card"))
+    let cl = devmon.text.t(lang, "Customize…")
+    let cw5 = devmon.app.widgets.btn_w(mut v, cl)
+    devmon.app.widgets.button(mut v, "btn-layout", cw - cw5, ry5 + 8.0, cw5, cl, 1u8, devmon.app.Msg.SettingsLayout)
+
+    // 6 Language
+    let ry6 = y0 + PITCH * 6.0
+    row_labels(mut v, "row-lang", 0.0, ry6, cw - 200.0, devmon.text.t(lang, "Language"), devmon.text.t(lang, "Interface language"))
+    let l_sel: u64 = match s.cfg.language {
+        .English => 0u64
+        .Spanish => 1u64
+    }
+    devmon.app.widgets.segmented2(mut v, "seg-lang", cw, ry6 + 22.0, "English", "Español", l_sel, 2u8)
+
+    // devices section
+    devmon.app.widgets.hairline(mut v, "set-sep2", 0.0, 380.0, cw)
+    let ey = 399.2
+    devmon.app.uix.text_left_center(mut v, "devs-ttl", 0.0, ey + 14.0, 200.0, devmon.app.theme.tracked(devmon.text.t(lang, "DEVICES")), 9.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+    let al = devmon.text.t(lang, "+ Add device")
+    let aw = devmon.app.widgets.btn_w(mut v, al)
+    devmon.app.widgets.button(mut v, "btn-add-dev", cw - aw, ey, aw, al, 0u8, devmon.app.Msg.SettingsAdd)
+
+    // source rows
+    let sy = 431.2
+    let n = s.cfg.sources.len()
+    for i in 0..n {
+        let src = s.cfg.sources[i]
+        let online = false
+        for d in s.devices {
+            if d.source.id == src.id {
+                online = d.online
+            }
+        }
+        let dot_col = if online { devmon.app.theme.good() } else { devmon.app.theme.muted() }
+        devmon.app.uix.canvas_at(mut v, "src-dot-${i}", 0.0, sy, 14.0, 38.0, |mut c| {
+            devmon.app.paint.disc(mut c, 7.0, 19.0, 3.5, dot_col)
+        })
+        devmon.app.uix.text_left_center(mut v, "src-name-${i}", 14.0, sy + 8.3, cw - 150.0, src.name, 12.5, ui.FACE_SEMIBOLD, devmon.app.theme.text())
+        let addr = match src.kind {
+            .Local => devmon.text.t(lang, "This PC · local")
+            .Http => devmon.text.source_agent(lang, src.url)
+            .Ssh => "SSH · ${src.address()}"
+        }
+        devmon.app.uix.text_left_center(mut v, "src-addr-${i}", 14.0, sy + 31.6, cw - 150.0, addr, 10.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+        let cy = sy + 19.3
+        if src.is_local() {
+            devmon.app.uix.text_right_center(mut v, "src-bi-${i}", cw, cy, 80.0, devmon.text.t(lang, "built in"), 10.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+        } else {
+            let rm = devmon.text.t(lang, "Remove")
+            let rw = devmon.app.widgets.btn_w(mut v, rm)
+            devmon.app.widgets.button(mut v, "src-rm-${i}", cw - rw, cy - 14.0, rw, rm, 3u8, devmon.app.Msg.SettingsRemove { ix: i })
+            let ed = devmon.text.t(lang, "Edit")
+            let ew = devmon.app.widgets.btn_w(mut v, ed)
+            devmon.app.widgets.button(mut v, "src-ed-${i}", cw - rw - 8.0 - ew, cy - 14.0, ew, ed, 1u8, devmon.app.Msg.SettingsEdit { ix: i })
+        }
+        sy += 48.6
+    }
+    if n == 1 {
+        devmon.app.uix.text_left_center(mut v, "src-hint", 0.0, sy + 4.0 + 7.3, cw, devmon.text.t(lang, "Add your VPS to watch it next to this PC. The agent is one static binary."), 11.0, ui.FACE_REGULAR, devmon.app.theme.muted())
+    }
+}

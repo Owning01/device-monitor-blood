@@ -1,0 +1,221 @@
+namespace devmon.app.uix
+
+// Absolute-positioning helpers: a pkg/ui `Stack` lays every child at its
+// top-left corner, and a transparent column with padding shifts content to
+// the exact point the original widget painted it at.
+
+/// Line box height for Segoe UI at `size` points (ascent 2210 + descent 514
+/// over a 2048 unit em). The Windows host centers glyphs inside the node's
+/// rect, so a box of this height holds one visually centered line.
+pub fn line_h(size: f32) -> f32 { size * 1.3301 }
+
+/// Transparent, content-hugging column whose content starts at (x, y) inside
+/// the enclosing stack.
+pub fn at<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, body: |mut ui.View<Msg>| -> ()) {
+    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, body)
+}
+
+/// Fixed-size column at (x, y): the base of a clickable box. A wrapper with
+/// the offset as padding places the real node at (x, y) so its hit rect and
+/// background land there (a node's own padding only shifts its children).
+pub fn box_at<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, style: ui.StyleId, body: |mut ui.View<Msg>| -> ()) {
+    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.col("b", ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: h }, style }, body)
+    })
+}
+
+/// Fixed-size box whose `on_input` handler attaches to the box itself (38x22
+/// switch, 28pt field) rather than to the padded wrapper column. `v.on_input`
+/// attaches to the node just closed; calling it after [[box_at]] would land on
+/// the Hug wrapper, whose rect spans from the stack origin to (x + w, y + h).
+pub fn input_box<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, style: ui.StyleId, send: |move ui.InputEvent| -> ui.Reply<Msg>) {
+    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.col("b", ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: h }, style }, |mut _v| ())
+        v.on_input(send)
+    })
+}
+
+/// Fixed-size box whose `on_drag` handler attaches to the box itself, like
+/// [[input_box]]. Calling `v.on_drag` after [[box_at]] would attach the grip
+/// to the Hug wrapper and start drags from all the space above and left of it.
+pub fn drag_box<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, style: ui.StyleId, send: |ui.DragEvent| -> Option<Msg>) {
+    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.col("b", ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: h }, style }, |mut _v| ())
+        v.on_drag(send)
+    })
+}
+
+/// Plain painted rectangle at (x, y) with size (w, h) inside a stack.
+pub fn rect_at<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, style: ui.StyleId) {
+    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.rect("r", ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: h }, style })
+    })
+}
+
+/// Single-line text with its top-left corner at (x, y), natural line box.
+pub fn text_at<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, text: str, style: ui.StyleId) {
+    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.text("t", text, style)
+    })
+}
+
+/// Text centered horizontally and vertically on (cx, cy).
+pub fn text_center_at<Msg>(mut v: ui.View<Msg>, key: str, cx: f32, cy: f32, w: f32, text: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style.plain().with_color(color).with_font(ui.Font.aligned(size, face, .Center)))
+    let lh = line_h(size)
+    let pad = ui.Insets { left: cx - w * 0.5, top: cy - lh * 0.5, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.text_box("t", text, ui.Sizing.Fixed { pt: w }, ui.Sizing.Fixed { pt: lh }, st)
+    })
+}
+
+/// Text starting at `x`, vertically centered on `cy`.
+pub fn text_left_center<Msg>(mut v: ui.View<Msg>, key: str, x: f32, cy: f32, w: f32, text: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style.plain().with_color(color).with_font(ui.Font.aligned(size, face, .Left)))
+    let lh = line_h(size)
+    let pad = ui.Insets { left: x, top: cy - lh * 0.5, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.text_box("t", text, ui.Sizing.Fixed { pt: w }, ui.Sizing.Fixed { pt: lh }, st)
+    })
+}
+
+/// Text ending at `right`, vertically centered on `cy`.
+pub fn text_right_center<Msg>(mut v: ui.View<Msg>, key: str, right: f32, cy: f32, w: f32, text: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style.plain().with_color(color).with_font(ui.Font.aligned(size, face, .Right)))
+    let lh = line_h(size)
+    let pad = ui.Insets { left: right - w, top: cy - lh * 0.5, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.text_box("t", text, ui.Sizing.Fixed { pt: w }, ui.Sizing.Fixed { pt: lh }, st)
+    })
+}
+
+/// Right-aligned text whose right edge sits at `right`, top at `y`. The width
+/// is measured; `text` has already been fitted by the caller.
+pub fn text_right_top<Msg>(mut v: ui.View<Msg>, key: str, right: f32, y: f32, text: str, size: f32, face: u8, color: ui.Color) {
+    let font = ui.Font.sized(size, face)
+    let tw = v.measure_text(text, font)
+    let w = tw + 2.0
+    let st = v.style(ui.Style.plain().with_color(color).with_font(ui.Font.aligned(size, face, .Right)))
+    let lh = line_h(size)
+    let pad = ui.Insets { left: right - w, top: y, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.text_box("t", text, ui.Sizing.Fixed { pt: w }, ui.Sizing.Fixed { pt: lh }, st)
+    })
+}
+
+/// Vector icon drawn on a canvas box of `size` x `size` at (x, y).
+pub fn icon_at<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, size: f32, icon: devmon.app.icons.Icon, color: ui.Color, weight: f32) {
+    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.canvas_static("c", ui.Size { w: size, h: size }, |mut c| {
+            devmon.app.icons.paint(mut c, size, icon, color, weight)
+        })
+    })
+}
+
+/// Canvas box at (x, y) of size (w, h) painted with `paint`.
+pub fn canvas_at<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, paint: |mut ui.canvas.Ctx| -> ()) {
+    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.canvas_static("c", ui.Size { w: w, h: h }, paint)
+    })
+}
+
+/// Canvas box at (x, y) whose node also receives raw pointer input (hover).
+pub fn chart_at<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, paint: |mut ui.canvas.Ctx| -> (), send: |move ui.InputEvent| -> ui.Reply<Msg>) {
+    let pad = ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }
+    v.col(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.canvas_static("c", ui.Size { w: w, h: h }, paint)
+        v.on_input(send)
+    })
+}
+
+/// Ellipsizes `text` to fit `max_w` points, like the original widget's `fit`.
+pub fn fit<Msg>(mut v: ui.View<Msg>, text: str, size: f32, face: u8, max_w: f32) -> str {
+    let font = ui.Font.sized(size, face)
+    let full = v.measure_text(text, font)
+    if full <= max_w {
+        return text.clone()
+    }
+    // Binary search over the byte length on a code point boundary.
+    let n = text.len()
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        let cut = boundary_before(text, mid)
+        let piece = text[0..cut]
+        let w = v.measure_text(piece, font)
+        if w <= max_w {
+            lo = cut
+        } else {
+            if cut == 0 {
+                hi = 0
+            } else {
+                hi = cut - 1
+            }
+        }
+    }
+    let head = text[0..lo]
+    "$head…"
+}
+
+priv fn boundary_before(text: str, at: u64) -> u64 {
+    let n = text.len()
+    let i = if at > n { n } else { at }
+    while i > 0 && i < n {
+        // Continuation bytes look like 10xxxxxx.
+        let b = text.byte(i)
+        if (b & 0xC0u8) != 0x80u8 {
+            break
+        }
+        i -= 1
+    }
+    i
+}
+
+/// Greedy word wrap: splits on single spaces and breaks before a word that
+/// would overflow max_w when measured at (size, face).
+pub fn wrap_lines<Msg>(mut v: ui.View<Msg>, text: str, size: f32, face: u8, max_w: f32) -> Vec<str> {
+    let font = ui.Font.sized(size, face)
+    let words: Vec<str> = []
+    let word = ""
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == 0x20u8 {
+            if word.len() > 0 { words.push(word.clone()); word = "" }
+            i += 1u64
+        } else {
+            let step: u64 = if b < 0x80u8 { 1u64 } else if b < 0xE0u8 { 2u64 } else if b < 0xF0u8 { 3u64 } else { 4u64 }
+            let e = if i + step < n { i + step } else { n }
+            word.push(text[i..e])
+            i = e
+        }
+    }
+    if word.len() > 0 { words.push(word.clone()) }
+    let out: Vec<str> = []
+    let line = ""
+    for w in words {
+        if line.len() == 0 {
+            line = w.clone()
+        } else {
+            let cand = "${line} ${w}"
+            if v.measure_text(cand, font) <= max_w {
+                line = cand
+            } else {
+                out.push(line.clone())
+                line = w.clone()
+            }
+        }
+    }
+    if line.len() > 0 { out.push(line.clone()) }
+    out
+}

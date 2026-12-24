@@ -1,0 +1,284 @@
+namespace devmon.netpoll
+
+// Non-blocking HTTP polling for remote devices. \`devmon.http.get\` sleeps on
+// the calling thread for up to its timeout, which would freeze the window
+// while an unreachable host times out. This client is a small state machine
+// the app advances from its own event loop: start a dial without waiting,
+// push the request once the socket accepts it, and read the answer as it
+// arrives. It speaks the same wire protocol as \`devmon.http\`.
+
+pub const PH_IDLE: u8 = 0
+pub const PH_CONNECTING: u8 = 1
+pub const PH_SENDING: u8 = 2
+pub const PH_READING: u8 = 3
+pub const TIMEOUT_MS: u64 = 6000
+pub const MAX_RESPONSE: u64 = 4_194_304
+
+pub enum Outcome {
+    Pending
+    Done { ok: bool, text: str }
+}
+
+/// One remote source's poll in flight. \`raw\` is the socket kept as a plain
+/// integer so a job can live in the app state between frames; \`close\` is the
+/// only place that turns it back into an owned descriptor.
+pub struct Job {
+    pub id: str = ""
+    pub url: str = ""
+    pub token: str = ""
+    pub poll_ms: u64 = 2000
+    pub phase: u8 = 0
+    pub raw: i32 = -1
+    pub req: std.bytes.Bytes
+    pub sent: u64 = 0
+    pub buf: std.bytes.Bytes
+    pub next_ms: u64 = 0
+    pub deadline_ms: u64 = 0
+}
+
+pub fn Job.new(id: str, url: str, token: str, poll_ms: u64) -> Job {
+    Job {
+        id: id.clone(),
+        url: url.clone(),
+        token: token.clone(),
+        poll_ms,
+        req: std.bytes.Bytes.new(),
+        buf: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn busy(jobs: Vec<Job>) -> bool {
+    for j in jobs {
+        if j.phase != PH_IDLE { return true }
+    }
+    false
+}
+
+pub fn close(mut j: Job) needs { std.sys.Net } {
+    if j.raw >= 0 {
+        let fd = std.os.from_raw(j.raw)
+        std.sys.Net.close_quiet(move fd)
+        j.raw = -1
+    }
+    j.phase = PH_IDLE
+    j.req.clear()
+    j.sent = 0u64
+    j.buf.clear()
+}
+
+priv fn finish(mut j: Job, ok: bool, text: str) -> Outcome needs { std.sys.Net } {
+    close(mut j)
+    Outcome.Done { ok, text: text.clone() }
+}
+
+/// Starts a request for \`j\`. The socket is opened without blocking; the
+/// caller pumps \`pump\` until it answers \`.Done\`.
+pub fn begin(mut j: Job, now_ms: u64) -> Outcome needs { std.sys.Net, std.sys.Dns } {
+    close(mut j)
+    let parsed = try {
+        devmon.http.parse_url(j.url)?
+    } catch {
+        devmon.http.UrlError { msg } => return Outcome.Done { ok: false, text: msg.clone() }
+    }
+    let literal: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(parsed.host, parsed.port)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let targets: Vec<std.sys.SocketAddr> = []
+    match literal {
+        .Some(sa) => targets.push(sa)
+        .None => {
+            let names: Option<Vec<str>> = try {
+                .Some(std.sys.Dns.resolve(parsed.host)?)
+            } catch {
+                _ => .None
+            }
+            match names {
+                .Some(list) => {
+                    for a in list {
+                        let one: Option<std.sys.SocketAddr> = try {
+                            .Some(std.sys.SocketAddr.parse_ip(a, parsed.port)?)
+                        } catch {
+                            std.Malformed { .. } => .None
+                        }
+                        match one {
+                            .Some(sa) => targets.push(sa)
+                            .None => ()
+                        }
+                    }
+                }
+                .None => ()
+            }
+            if targets.len() == 0 {
+                return Outcome.Done { ok: false, text: "cannot resolve ${parsed.host}" }
+            }
+        }
+    }
+    let raw: i32 = -1
+    let connected_now = false
+    let last_err = ""
+    for sa in targets {
+        let cs: Option<std.os.TcpConnectStart> = try {
+            .Some(std.sys.Net.connect_start(sa)?)
+        } catch {
+            err => {
+                last_err = std.text.show(err)
+                .None
+            }
+        }
+        match cs {
+            .Some(st) => {
+                match move st {
+                    .Connected { fd } => {
+                        raw = std.os.into_raw(move fd)
+                        connected_now = true
+                    }
+                    .InProgress { fd } => raw = std.os.into_raw(move fd)
+                }
+            }
+            .None => ()
+        }
+        if raw >= 0 { break }
+    }
+    if raw < 0 {
+        if last_err.len() > 0 {
+            return Outcome.Done { ok: false, text: "cannot connect: ${last_err}" }
+        }
+        return Outcome.Done { ok: false, text: "cannot connect" }
+    }
+    j.raw = raw
+    j.phase = if connected_now { PH_SENDING } else { PH_CONNECTING }
+    let wire = devmon.http.request(parsed, j.token.clone(), devmon.http.VERSION)
+    j.req.push_str(wire)
+    j.sent = 0u64
+    j.deadline_ms = now_ms + TIMEOUT_MS
+    pump(mut j, now_ms)
+}
+
+priv fn headers_done(buf: std.bytes.Bytes) -> bool {
+    let view = buf.view_of()
+    match devmon.http.header_end(view) {
+        .Some(end) => {
+            let head = try {
+                std.bytes.to_str(view[..end])?
+            } catch {
+                std.Malformed { .. } => ""
+            }
+            match devmon.http.content_length(head) {
+                .Some(len) => buf.len() >= end + len
+                .None => false
+            }
+        }
+        .None => false
+    }
+}
+
+priv fn finish_buf(mut j: Job) -> Outcome needs { std.sys.Net } {
+    let resp = try {
+        devmon.http.parse_response(j.buf.view_of())?
+    } catch {
+        devmon.http.Error { msg } => return finish(mut j, false, msg.clone())
+    }
+    finish(mut j, true, resp.body.clone())
+}
+
+priv fn read_step(mut j: Job) -> Outcome needs { std.sys.Net } {
+    let fd = std.os.from_raw(j.raw)
+    let out: Option<Outcome> = .None
+    let i: u64 = 0
+    while i < 64u64 && out.is_none() {
+        i += 1u64
+        let got: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut j.buf, 8192u64)?)
+        } catch {
+            e => .Err(e)
+        }
+        match got {
+            .Err(e) => {
+                match e.kind {
+                    .WouldBlock => out = .Some(Outcome.Pending)
+                    _ => out = .Some(finish(mut j, false, "read failed: ${std.text.show(e)}"))
+                }
+            }
+            .Ok(n) => {
+                if n == 0u64 {
+                    out = .Some(finish_buf(mut j))
+                } else if j.buf.len() > MAX_RESPONSE {
+                    out = .Some(finish(mut j, false, "response too large"))
+                } else if headers_done(j.buf) {
+                    out = .Some(finish_buf(mut j))
+                } else {
+                    ()
+                }
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    match move out {
+        .Some(o) => o
+        .None => Outcome.Pending
+    }
+}
+
+/// True when the dial reported an error that only means "not finished yet":
+/// Windows refuses TCP_NODELAY on a socket whose handshake is still pending
+/// with WSAEINVAL, which \`connect_finish\` surfaces as \`.Invalid\` after
+/// SO_ERROR said zero.
+priv fn still_connecting(e: std.sys.IoError) -> bool {
+    e.kind is .Invalid
+}
+
+/// Advances a job in flight. Never blocks: a socket that is not ready yet
+/// simply answers \`.Pending\` until the next call.
+pub fn pump(mut j: Job, now_ms: u64) -> Outcome needs { std.sys.Net } {
+    if j.phase == PH_IDLE {
+        return Outcome.Pending
+    }
+    if now_ms >= j.deadline_ms {
+        let timed_out = if j.phase == PH_CONNECTING {
+            "cannot connect: connection timed out"
+        } else {
+            "the device did not answer in time"
+        }
+        return finish(mut j, false, timed_out)
+    }
+    if j.phase == PH_CONNECTING {
+        let fd = std.os.from_raw(j.raw)
+        let cf: Result<u64, std.sys.IoError> = try {
+            std.sys.Net.connect_finish(fd)?
+            .Ok(0u64)
+        } catch {
+            e => .Err(e)
+        }
+        let _ = std.os.into_raw(move fd)
+        match cf {
+            .Ok(_) => j.phase = PH_SENDING
+            .Err(e) => {
+                if still_connecting(e) { return Outcome.Pending }
+                return finish(mut j, false, "cannot connect: ${std.text.show(e)}")
+            }
+        }
+    }
+    if j.phase == PH_SENDING {
+        let fd = std.os.from_raw(j.raw)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, j.req, j.sent)?)
+        } catch {
+            e => .Err(e)
+        }
+        let _ = std.os.into_raw(move fd)
+        match res {
+            .Err(e) => {
+                if e.kind is .WouldBlock { return Outcome.Pending }
+                return finish(mut j, false, "cannot send request: ${std.text.show(e)}")
+            }
+            .Ok(n) => {
+                j.sent += n
+                if j.sent < j.req.len() { return Outcome.Pending }
+                j.phase = PH_READING
+            }
+        }
+    }
+    read_step(mut j)
+}

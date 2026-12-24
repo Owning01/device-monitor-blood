@@ -1,0 +1,462 @@
+namespace devmon.speed
+
+// On-demand throughput test, the same measurement the Rust widget runs: pull
+// 25 MB from Cloudflare's speed endpoint, push 10 MB back, and divide by the
+// elapsed time. The Rust build does it on a worker thread; here the steps are
+// a state machine the app pumps from its frame loop, so the window stays live.
+
+pub const HOST: str = "speed.cloudflare.com"
+pub const PORT: u16 = 80
+pub const DOWN_PATH: str = "/__down?bytes=25000000"
+pub const UP_PATH: str = "/__up"
+pub const UP_BYTES: u64 = 10_000_000
+pub const CONNECT_TIMEOUT_MS: u64 = 8_000
+pub const REQUEST_TIMEOUT_MS: u64 = 90_000
+
+pub const PH_IDLE: u8 = 0
+pub const PH_DOWN_CONNECT: u8 = 1
+pub const PH_DOWN_SEND: u8 = 2
+pub const PH_DOWN_HEAD: u8 = 3
+pub const PH_DOWN_BODY: u8 = 4
+pub const PH_UP_CONNECT: u8 = 5
+pub const PH_UP_SEND: u8 = 6
+pub const PH_UP_HEAD: u8 = 7
+pub const PH_DONE: u8 = 8
+
+/// One speed test in flight. \`raw\` is the socket kept as a plain integer so
+/// the job can live in the app state between frames.
+pub struct Job {
+    pub phase: u8 = 0
+    pub raw: i32 = -1
+    pub tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub sent: u64 = 0
+    pub total: u64 = 0
+    pub want: u64 = 0
+    pub started_ns: u64 = 0
+    pub deadline_ms: u64 = 0
+    pub down_mbps: f32 = 0.0
+    pub up_mbps: f32 = 0.0
+    pub error: str = ""
+}
+
+pub fn Job.new() -> Job {
+    Job {}
+}
+
+pub fn running(j: Job) -> bool {
+    j.phase != PH_IDLE && j.phase != PH_DONE
+}
+
+pub fn close_conn(mut j: Job) needs { std.sys.Net } {
+    if j.raw >= 0 {
+        let fd = std.os.from_raw(j.raw)
+        std.sys.Net.close_quiet(move fd)
+        j.raw = -1
+    }
+}
+
+priv fn fail_job(mut j: Job, msg: str) needs { std.sys.Net } {
+    close_conn(mut j)
+    j.error = msg.clone()
+    j.phase = PH_DONE
+}
+
+priv fn down_request() -> str {
+    "GET ${DOWN_PATH} HTTP/1.1\r\nHost: ${HOST}\r\nUser-Agent: devmon-widget/${devmon.http.VERSION}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+}
+
+priv fn up_request() -> str {
+    "POST ${UP_PATH} HTTP/1.1\r\nHost: ${HOST}\r\nUser-Agent: devmon-widget/${devmon.http.VERSION}\r\nAccept: */*\r\nContent-Length: ${UP_BYTES}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+}
+
+priv struct Dialed {
+    pub raw: i32 = -1
+    pub connected: bool = false
+    pub err: str = ""
+}
+
+priv fn dial(host: str, port: u16) -> Dialed needs { std.sys.Net, std.sys.Dns } {
+    let out = Dialed {}
+    let addrs: Vec<std.sys.SocketAddr> = []
+    let lit: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(host, port)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match lit {
+        .Some(sa) => addrs.push(sa)
+        .None => {
+            let names: Option<Vec<str>> = try {
+                .Some(std.sys.Dns.resolve(host)?)
+            } catch {
+                _ => .None
+            }
+            match names {
+                .Some(list) => {
+                    for a in list {
+                        let one: Option<std.sys.SocketAddr> = try {
+                            .Some(std.sys.SocketAddr.parse_ip(a, port)?)
+                        } catch {
+                            std.Malformed { .. } => .None
+                        }
+                        match one {
+                            .Some(sa) => addrs.push(sa)
+                            .None => ()
+                        }
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+    if addrs.len() == 0 {
+        out.err = "cannot resolve ${host}"
+        return out
+    }
+    let last = ""
+    for sa in addrs {
+        let cs: Option<std.os.TcpConnectStart> = try {
+            .Some(std.sys.Net.connect_start(sa)?)
+        } catch {
+            e => {
+                last = std.text.show(e)
+                .None
+            }
+        }
+        match cs {
+            .Some(st) => {
+                match move st {
+                    .Connected { fd } => {
+                        out.raw = std.os.into_raw(move fd)
+                        out.connected = true
+                        break
+                    }
+                    .InProgress { fd } => {
+                        out.raw = std.os.into_raw(move fd)
+                        break
+                    }
+                }
+            }
+            .None => ()
+        }
+    }
+    if out.raw < 0 {
+        out.err = if last.len() > 0 { last.clone() } else { "cannot connect" }
+    }
+    out
+}
+
+priv fn found_head(rx: std.bytes.Bytes) -> u64 {
+    match devmon.http.header_end(rx.view_of()) {
+        .Some(end) => end
+        .None => 0u64
+    }
+}
+
+/// Starts a test. The download dial is opened without blocking; the app
+/// pumps \`pump\` until the phase reaches \`PH_DONE\`.
+pub fn start(mut j: Job, now_ms: u64) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    close_conn(mut j)
+    j.error = ""
+    j.down_mbps = 0.0
+    j.up_mbps = 0.0
+    j.sent = 0u64
+    j.total = 0u64
+    j.want = 0u64
+    j.tx.clear()
+    j.rx.clear()
+    let d = dial(HOST, PORT)
+    if d.raw < 0 {
+        j.error = "download failed: ${d.err}"
+        j.phase = PH_DONE
+        return
+    }
+    j.raw = d.raw
+    j.phase = if d.connected { PH_DOWN_SEND } else { PH_DOWN_CONNECT }
+    j.tx.push_str(down_request())
+    j.sent = 0u64
+    j.deadline_ms = if d.connected { now_ms + REQUEST_TIMEOUT_MS } else { now_ms + CONNECT_TIMEOUT_MS }
+    pump(mut j, now_ms)
+}
+
+/// Advances the test in flight. Never blocks: a socket that has nothing to
+/// give yet simply returns, and the next pump picks up where it left off.
+pub fn pump(mut j: Job, now_ms: u64) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    if j.phase == PH_IDLE || j.phase == PH_DONE {
+        return
+    }
+    if now_ms >= j.deadline_ms {
+        if j.phase == PH_UP_CONNECT || j.phase == PH_UP_SEND || j.phase == PH_UP_HEAD {
+            fail_job(mut j, "upload failed: timed out")
+        } else if j.phase == PH_DOWN_CONNECT {
+            fail_job(mut j, "download failed: connection timed out")
+        } else {
+            fail_job(mut j, "download failed: timed out")
+        }
+        return
+    }
+    // ---- download: finish the dial ----
+    if j.phase == PH_DOWN_CONNECT {
+        let fd = std.os.from_raw(j.raw)
+        let cf: Result<u64, std.sys.IoError> = try {
+            std.sys.Net.connect_finish(fd)?
+            .Ok(0u64)
+        } catch {
+            e => .Err(e)
+        }
+        let _ = std.os.into_raw(move fd)
+        match cf {
+            .Ok(_) => {
+                j.phase = PH_DOWN_SEND
+                j.deadline_ms = now_ms + REQUEST_TIMEOUT_MS
+            }
+            .Err(e) => {
+                if e.kind is .Invalid { return }
+                fail_job(mut j, "download failed: ${std.text.show(e)}")
+                return
+            }
+        }
+    }
+    // ---- download: push the GET ----
+    if j.phase == PH_DOWN_SEND {
+        let fd = std.os.from_raw(j.raw)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, j.tx, j.sent)?)
+        } catch {
+            e => .Err(e)
+        }
+        let _ = std.os.into_raw(move fd)
+        match res {
+            .Err(e) => {
+                if e.kind is .WouldBlock { return }
+                fail_job(mut j, "download failed: ${std.text.show(e)}")
+                return
+            }
+            .Ok(n) => {
+                j.sent += n
+                if j.sent < j.tx.len() { return }
+                j.phase = PH_DOWN_HEAD
+            }
+        }
+    }
+    // ---- download: wait for the response head ----
+    if j.phase == PH_DOWN_HEAD {
+        let fd = std.os.from_raw(j.raw)
+        let stop = false
+        let err = ""
+        let end = found_head(j.rx)
+        let guard = 0u64
+        while guard < 64u64 && !stop && err.len() == 0 {
+            guard += 1u64
+            let got: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Net.recv_upto(fd, mut j.rx, 8192u64)?)
+            } catch {
+                e => .Err(e)
+            }
+            match got {
+                .Err(e) => {
+                    if e.kind is .WouldBlock { stop = true } else { err = "download failed: ${std.text.show(e)}" }
+                }
+                .Ok(n) => {
+                    if n == 0u64 {
+                        err = "download failed: empty response"
+                    } else {
+                        end = found_head(j.rx)
+                        if end > 0u64 { stop = true }
+                    }
+                }
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+        if err.len() > 0 {
+            fail_job(mut j, err)
+            return
+        }
+        if end == 0u64 || j.rx.len() < end { return }
+        let view = j.rx.view_of()
+        let head = try {
+            std.bytes.to_str(view[..end])?
+        } catch {
+            std.Malformed { .. } => ""
+        }
+        let status = head.lines().get(0) ?? ""
+        if !status.contains(" 200 ") {
+            fail_job(mut j, "download failed: status ${status}")
+            return
+        }
+        j.want = devmon.http.content_length(head) ?? 0u64
+        j.total = j.rx.len() - end
+        j.rx.clear()
+        j.started_ns = std.sys.Clock.now()
+        j.phase = PH_DOWN_BODY
+    }
+    // ---- download: drain the body ----
+    if j.phase == PH_DOWN_BODY {
+        let fd = std.os.from_raw(j.raw)
+        let stop = false
+        let err = ""
+        let finished = false
+        let guard = 0u64
+        while guard < 8192u64 && !stop && err.len() == 0 && !finished {
+            guard += 1u64
+            let got: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Net.recv_upto(fd, mut j.rx, 65536u64)?)
+            } catch {
+                e => .Err(e)
+            }
+            match got {
+                .Err(e) => {
+                    if e.kind is .WouldBlock { stop = true } else { err = "download interrupted: ${std.text.show(e)}" }
+                }
+                .Ok(n) => {
+                    if n == 0u64 {
+                        finished = true
+                    } else {
+                        j.total += n
+                        j.rx.clear()
+                        if j.want > 0u64 && j.total >= j.want { finished = true }
+                    }
+                }
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+        if err.len() > 0 {
+            fail_job(mut j, err)
+            return
+        }
+        if !finished { return }
+        let elapsed = std.sys.Clock.now() - j.started_ns
+        if j.total == 0u64 {
+            fail_job(mut j, "the endpoint sent no data")
+            return
+        }
+        if elapsed > 0u64 {
+            let secs = elapsed.to_f32() / 1_000_000_000.0
+            j.down_mbps = j.total.to_f32() * 8.0 / 1_000_000.0 / secs
+        }
+        // ---- start the upload ----
+        close_conn(mut j)
+        j.rx.clear()
+        j.tx.clear()
+        j.tx.push_str(up_request())
+        let base = j.tx.len()
+        j.tx.resize(base + UP_BYTES, 7u8)
+        j.sent = 0u64
+        j.started_ns = std.sys.Clock.now()
+        let d = dial(HOST, PORT)
+        if d.raw < 0 {
+            fail_job(mut j, "upload failed: ${d.err}")
+            return
+        }
+        j.raw = d.raw
+        j.phase = if d.connected { PH_UP_SEND } else { PH_UP_CONNECT }
+        j.deadline_ms = if d.connected { now_ms + REQUEST_TIMEOUT_MS } else { now_ms + CONNECT_TIMEOUT_MS }
+        if !d.connected { return }
+    }
+    // ---- upload: finish the dial ----
+    if j.phase == PH_UP_CONNECT {
+        let fd = std.os.from_raw(j.raw)
+        let cf: Result<u64, std.sys.IoError> = try {
+            std.sys.Net.connect_finish(fd)?
+            .Ok(0u64)
+        } catch {
+            e => .Err(e)
+        }
+        let _ = std.os.into_raw(move fd)
+        match cf {
+            .Ok(_) => {
+                j.phase = PH_UP_SEND
+                j.deadline_ms = now_ms + REQUEST_TIMEOUT_MS
+            }
+            .Err(e) => {
+                if e.kind is .Invalid { return }
+                fail_job(mut j, "upload failed: ${std.text.show(e)}")
+                return
+            }
+        }
+    }
+    // ---- upload: push the POST and its body ----
+    if j.phase == PH_UP_SEND {
+        let fd = std.os.from_raw(j.raw)
+        let stop = false
+        let err = ""
+        let guard = 0u64
+        while guard < 8192u64 && !stop && err.len() == 0 && j.sent < j.tx.len() {
+            guard += 1u64
+            let res: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Net.send_from(fd, j.tx, j.sent)?)
+            } catch {
+                e => .Err(e)
+            }
+            match res {
+                .Err(e) => {
+                    if e.kind is .WouldBlock { stop = true } else { err = "upload failed: ${std.text.show(e)}" }
+                }
+                .Ok(n) => {
+                    if n == 0u64 { stop = true } else { j.sent += n }
+                }
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+        if err.len() > 0 {
+            fail_job(mut j, err)
+            return
+        }
+        if j.sent < j.tx.len() { return }
+        j.phase = PH_UP_HEAD
+    }
+    // ---- upload: wait for the answer head ----
+    if j.phase == PH_UP_HEAD {
+        let fd = std.os.from_raw(j.raw)
+        let stop = false
+        let err = ""
+        let end = found_head(j.rx)
+        let guard = 0u64
+        while guard < 64u64 && !stop && err.len() == 0 {
+            guard += 1u64
+            let got: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Net.recv_upto(fd, mut j.rx, 8192u64)?)
+            } catch {
+                e => .Err(e)
+            }
+            match got {
+                .Err(e) => {
+                    if e.kind is .WouldBlock { stop = true } else { err = "upload failed: ${std.text.show(e)}" }
+                }
+                .Ok(n) => {
+                    if n == 0u64 {
+                        err = "upload failed: empty response"
+                    } else {
+                        end = found_head(j.rx)
+                        if end > 0u64 { stop = true }
+                    }
+                }
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+        if err.len() > 0 {
+            fail_job(mut j, err)
+            return
+        }
+        if end == 0u64 || j.rx.len() < end { return }
+        let view = j.rx.view_of()
+        let head = try {
+            std.bytes.to_str(view[..end])?
+        } catch {
+            std.Malformed { .. } => ""
+        }
+        let status = head.lines().get(0) ?? ""
+        if !status.contains(" 200 ") {
+            fail_job(mut j, "upload failed: status ${status}")
+            return
+        }
+        let elapsed = std.sys.Clock.now() - j.started_ns
+        if elapsed > 0u64 {
+            let secs = elapsed.to_f32() / 1_000_000_000.0
+            j.up_mbps = UP_BYTES.to_f32() * 8.0 / 1_000_000.0 / secs
+        }
+        close_conn(mut j)
+        j.phase = PH_DONE
+    }
+}

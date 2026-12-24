@@ -277,6 +277,7 @@ pub struct Collector {
     prev_cores: Vec<CpuTimes> = []
     prev_net: Option<(u64, u64)> = .None
     prev_disk: Option<(u64, u64)> = .None
+    prev_diskio: Option<(u64, u64)> = .None
     prev_at_ms: Option<u64> = .None
     prev_total: u64 = 0
     peaks: Map<u32, Peak> = Map.new()
@@ -304,7 +305,10 @@ priv fn rate_per_sec(delta: u64, dt_ms: u64) -> f64 {
 }
 
 /// Read every counter once and build the snapshot the card draws.
-pub fn Collector.sample(mut c: Collector, now_ms: u64) -> devmon.model.Snapshot needs { std.sys.Fs, std.sys.Process } {
+pub fn Collector.sample(mut c: Collector, now_ms: u64) -> devmon.model.Snapshot needs { std.sys.Fs, std.sys.Process, devmon.win.WinMetrics } {
+    if std.os.target() is .Windows {
+        return c.sample_windows(now_ms)
+    }
     let stat = read_or("/proc/stat", "")
     let cur_cpu = parse_cpu_times(stat)
     let cur_cores = parse_core_times(stat)
@@ -485,6 +489,172 @@ priv fn Collector.scan_processes(mut c: Collector, total_ticks: u64, dt_ms: u64)
     } }
     if out.len() > 8 {
         out.truncate(8)
+    }
+    out
+}
+
+// ---- Windows side ---------------------------------------------------------
+
+priv fn Collector.sample_windows(mut c: Collector, now_ms: u64) -> devmon.model.Snapshot needs { devmon.win.WinMetrics } {
+    let wt = devmon.win.cpu_times()
+    let cur_cpu = Option<CpuTimes>.Some(CpuTimes { total: wt.kernel + wt.user, idle: wt.idle })
+    let wcores = devmon.win.cpu_cores()
+    let cur_cores: Vec<CpuTimes> = []
+    for i in 0..wcores.len() {
+        let w = wcores[i]
+        cur_cores.push(CpuTimes { total: w.kernel + w.user, idle: w.idle })
+    }
+
+    let usage: Option<f32> = match c.prev_cpu {
+        .Some(prev) => match cur_cpu {
+            .Some(cur) => cpu_usage(prev, cur)
+            .None => .None
+        }
+        .None => .None
+    }
+
+    let cores: Vec<f32> = []
+    for i in 0..cur_cores.len() {
+        let prev = c.prev_cores.get_view(i)
+        match prev {
+            .Some(p) => {
+                match cpu_usage(p.clone(), cur_cores[i]) {
+                    .Some(u) => cores.push(u)
+                    .None => cores.push(0.0)
+                }
+            }
+            .None => cores.push(0.0)
+        }
+    }
+
+    let dt_ms = match c.prev_at_ms {
+        .Some(t) => if now_ms > t { now_ms - t } else { 0 }
+        .None => 0
+    }
+
+    let mem = devmon.win.memory()
+    let uptime = devmon.win.uptime()
+    let net_now = devmon.win.net_totals()
+
+    let net = match c.prev_net {
+        .Some(prev) => devmon.model.Net {
+            rx: rate_per_sec(if net_now.0 > prev.0 { net_now.0 - prev.0 } else { 0 }, dt_ms)
+            tx: rate_per_sec(if net_now.1 > prev.1 { net_now.1 - prev.1 } else { 0 }, dt_ms)
+        }
+        .None => devmon.model.Net {}
+    }
+
+    if c.started_at == 0 {
+        c.started_at = now_ms
+        c.hostname = devmon.win.hostname()
+        c.os = devmon.win.os_name()
+        c.cpu_name = devmon.win.cpu_name()
+        c.threads = std.u64.to_u32(cur_cores.len())
+        if devmon.win.is_laptop() {
+            c.form = .Laptop
+        }
+    }
+
+    let diskio_now = devmon.win.diskio_totals()
+    let disk_io = match c.prev_diskio {
+        .Some(prev) => devmon.model.DiskIo {
+            read: rate_per_sec(if diskio_now.0 > prev.0 { diskio_now.0 - prev.0 } else { 0 }, dt_ms)
+            write: rate_per_sec(if diskio_now.1 > prev.1 { diskio_now.1 - prev.1 } else { 0 }, dt_ms)
+        }
+        .None => devmon.model.DiskIo {}
+    }
+    let gpus = devmon.win.gpus()
+    let gpu_power: Option<f32> = .None
+    for g in gpus {
+        match g.power {
+            .Some(w) => match gpu_power {
+                .Some(acc) => gpu_power = .Some(acc + w)
+                .None => gpu_power = .Some(w)
+            }
+            .None => ()
+        }
+    }
+    let processes = c.scan_win_processes(dt_ms)
+    let disks = devmon.win.disks()
+    let power = devmon.power.estimate(usage, .None, c.threads, c.form, gpu_power, disks.len())
+
+    let snapshot = devmon.model.Snapshot {
+        id: "local"
+        hostname: c.hostname.clone()
+        platform: "windows"
+        os: c.os.clone()
+        app_version: "0.1.0"
+        uptime
+        form_factor: c.form
+        cpu: devmon.model.Cpu {
+            name: c.cpu_name.clone()
+            usage
+            cores
+            threads: c.threads
+            clock_mhz: devmon.win.clock_mhz()
+            temp: .None
+            power: power.cpu
+        }
+        memory: mem
+        gpus
+        disks
+        fans: []
+        net
+        disk_io
+        power
+        processes
+        vps: .None
+        collected_at: now_ms
+    }
+
+    c.prev_cpu = cur_cpu
+    c.prev_cores = cur_cores
+    c.prev_net = .Some(net_now)
+    c.prev_diskio = .Some(diskio_now)
+    c.prev_at_ms = .Some(now_ms)
+    snapshot
+}
+
+priv fn Collector.scan_win_processes(mut c: Collector, dt_ms: u64) -> Vec<devmon.model.Process> needs { devmon.win.WinMetrics } {
+    let out: Vec<devmon.model.Process> = []
+    let procs = devmon.win.processes()
+    let gpu_mem = devmon.win.gpu_procs()
+    let threads = if c.threads > 0 { c.threads.to_f64() } else { 1.0 }
+    for p in procs {
+        let prev_peak = match c.peaks.get_view(p.pid) {
+            .Some(v) => Peak { cpu: v.cpu, mem: v.mem, ticks: v.ticks }
+            .None => Peak {}
+        }
+        let delta = if p.cpu_100ns > prev_peak.ticks { p.cpu_100ns - prev_peak.ticks } else { 0 }
+        let cpu: f32 = if dt_ms > 0 {
+            (delta.to_f64() / (dt_ms.to_f64() * 10000.0 * threads) * 100.0).to_f32()
+        } else {
+            0.0
+        }
+        let peak = Peak {
+            cpu: std.num.max(prev_peak.cpu, cpu)
+            mem: std.num.max(prev_peak.mem, p.mem)
+            ticks: p.cpu_100ns
+        }
+        c.peaks.insert(p.pid, peak)
+        let exe: Option<str> = if p.path.is_empty() { .None } else { .Some(p.path.clone()) }
+        out.push(devmon.model.Process {
+            pid: p.pid
+            name: p.name.clone()
+            cpu
+            cpu_peak: peak.cpu
+            mem: p.mem
+            mem_peak: peak.mem
+            gpu_mem: gpu_mem.get_view(p.pid).map({ move v => v.clone() })
+            exe
+        })
+    }
+    out.sort_by { a, b => {
+        let c1 = Ord.cmp(b.cpu_peak, a.cpu_peak)
+        if c1 != .Equal { c1 } else { Ord.cmp(b.mem_peak, a.mem_peak) }
+    } }
+    if out.len() > 400 {
+        out.truncate(400)
     }
     out
 }

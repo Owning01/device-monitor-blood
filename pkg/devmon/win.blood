@@ -1,0 +1,411 @@
+namespace devmon.win
+
+// Windows collector: Win32 calls through the C helper in win_metrics.c, which
+// Blood compiles and links when the target is Windows. The Linux build never
+// reaches these functions (collect.blood folds the branch on std.os.target()).
+
+@derive(Copy, std.Show)
+pub struct CpuTimes {
+    pub idle: u64 = 0
+    pub kernel: u64 = 0
+    pub user: u64 = 0
+}
+
+@derive(std.Show)
+pub struct WinProc {
+    pub pid: u32 = 0
+    pub name: str = ""
+    pub mem: u64 = 0
+    pub cpu_100ns: u64 = 0
+    pub path: str = ""
+}
+
+pub shareable extern service WinMetrics {
+    fn dm_win_cpu_times(mut out: [u64]) -> i32 = "dm_win_cpu_times";
+    fn dm_win_cpu_cores(mut out: [u64]) -> i32 = "dm_win_cpu_cores";
+    fn dm_win_mem(mut out: [u64]) -> i32 = "dm_win_mem";
+    fn dm_win_uptime_ms() -> u64 = "dm_win_uptime_ms";
+    fn dm_win_hostname(mut out: [u8]) -> i32 = "dm_win_hostname";
+    fn dm_win_cpu_name(mut out: [u8]) -> i32 = "dm_win_cpu_name";
+    fn dm_win_os_name(mut out: [u8]) -> i32 = "dm_win_os_name";
+    fn dm_win_disks(mut names: [u8], mut sizes: [u64]) -> i32 = "dm_win_disks";
+    fn dm_win_net(mut out: [u64]) -> i32 = "dm_win_net";
+    fn dm_win_procs(mut names: [u8], mut rows: [u64]) -> i32 = "dm_win_procs";
+    fn dm_win_laptop() -> i32 = "dm_win_laptop";
+    fn dm_win_clock_mhz() -> u64 = "dm_win_clock_mhz";
+    fn dm_win_gpus(mut names: [u8], mut rows: [u64]) -> i32 = "dm_win_gpus";
+    fn dm_win_gpu_procs(mut pids: [u64], mut bytes: [u64]) -> i32 = "dm_win_gpu_procs";
+    fn dm_win_diskio(mut out: [u64]) -> i32 = "dm_win_diskio";
+    fn dm_win_clipboard(text: [u8]) -> i32 = "dm_win_clipboard";
+    fn dm_win_ssh_start(target: [u8], cmd: [u8], port: i32) -> i32 = "dm_win_ssh_start";
+    fn dm_win_ssh_pump(id: i32) -> i32 = "dm_win_ssh_pump";
+    fn dm_win_ssh_out_len(id: i32) -> u64 = "dm_win_ssh_out_len";
+    fn dm_win_ssh_err_len(id: i32) -> u64 = "dm_win_ssh_err_len";
+    fn dm_win_ssh_out_copy(id: i32, mut out: [u8]) -> u64 = "dm_win_ssh_out_copy";
+    fn dm_win_ssh_err_copy(id: i32, mut out: [u8]) -> u64 = "dm_win_ssh_err_copy";
+    fn dm_win_ssh_close(id: i32) = "dm_win_ssh_close";
+    fn dm_win_ssh_last_error(mut out: [u8]) -> i32 = "dm_win_ssh_last_error";
+    fn dm_win_tray_start() = "dm_win_tray_start";
+    fn dm_win_tray_ready() -> i32 = "dm_win_tray_ready";
+    fn dm_win_tray_poll() -> i32 = "dm_win_tray_poll";
+    fn dm_win_tray_set_labels(show: [u8], hide: [u8], lstart: [u8], lstop: [u8], quit: [u8], llm_on: i32) = "dm_win_tray_set_labels";
+    fn dm_win_llm_running() -> i32 = "dm_win_llm_running";
+    fn dm_win_llm_start() = "dm_win_llm_start";
+    fn dm_win_llm_stop() = "dm_win_llm_stop";
+    fn dm_win_instance_claim(path: [u8]) -> i32 = "dm_win_instance_claim";
+    fn dm_win_show_flag_write(path: [u8]) = "dm_win_show_flag_write";
+    fn dm_win_show_flag_take(path: [u8]) -> i32 = "dm_win_show_flag_take";
+    fn dm_win_window_minimize() -> i32 = "dm_win_window_minimize";
+    fn dm_win_window_restore() -> i32 = "dm_win_window_restore";
+    fn dm_win_set_topmost(on: i32) -> i32 = "dm_win_set_topmost";
+    fn dm_win_enable_resize() -> i32 = "dm_win_enable_resize";
+    fn dm_win_logical_rect(mut out: [u64]) -> i32 = "dm_win_logical_rect";
+}
+
+/// Copies UTF-8 text to the Windows clipboard (CF_UNICODETEXT).
+pub fn clipboard_set(text: str) -> bool needs { WinMetrics } {
+    let buf = std.bytes.of_str(text)
+    let view = buf.view_of()
+    WinMetrics.dm_win_clipboard(view) != 0
+}
+
+pub fn cpu_times() -> CpuTimes needs { WinMetrics } {
+    let out = std.Vec.filled(3, 0u64)
+    let sl = std.Vec.view_of_mut(mut out)
+    let n = WinMetrics.dm_win_cpu_times(mut sl)
+    if n < 3 {
+        return CpuTimes {}
+    }
+    CpuTimes { idle: out[0], kernel: out[1], user: out[2] }
+}
+
+pub fn cpu_cores() -> Vec<CpuTimes> needs { WinMetrics } {
+    let out: Vec<CpuTimes> = []
+    let cap: u64 = 3 * 256
+    let buf = std.Vec.filled(cap, 0u64)
+    let sl = std.Vec.view_of_mut(mut buf)
+    let n = WinMetrics.dm_win_cpu_cores(mut sl)
+    for i in 0..n {
+        let k = i.to_u64() * 3
+        out.push(CpuTimes { idle: buf[k], kernel: buf[k + 1], user: buf[k + 2] })
+    }
+    out
+}
+
+pub fn memory() -> devmon.model.Memory needs { WinMetrics } {
+    let out = std.Vec.filled(2, 0u64)
+    let sl = std.Vec.view_of_mut(mut out)
+    let n = WinMetrics.dm_win_mem(mut sl)
+    if n < 2 {
+        return devmon.model.Memory {}
+    }
+    let total = out[0]
+    let avail = out[1]
+    let used = if total > avail { total - avail } else { 0 }
+    devmon.model.Memory { total, used }
+}
+
+pub fn uptime() -> u64 needs { WinMetrics } {
+    WinMetrics.dm_win_uptime_ms() / 1000
+}
+
+priv fn text_from(buf: std.bytes.Bytes, n: i32) -> str {
+    if n <= 0 {
+        return ""
+    }
+    let len = n.to_u64()
+    if len > buf.len() {
+        return ""
+    }
+    std.text.from_utf8_lossy(buf.view_range(0, len))
+}
+
+pub fn hostname() -> str needs { WinMetrics } {
+    let buf = std.bytes.Bytes.zeroed(256)
+    let sl = buf.slice_mut(0, 256)
+    let n = WinMetrics.dm_win_hostname(mut sl)
+    text_from(buf, n)
+}
+
+pub fn cpu_name() -> str needs { WinMetrics } {
+    let buf = std.bytes.Bytes.zeroed(512)
+    let sl = buf.slice_mut(0, 512)
+    let n = WinMetrics.dm_win_cpu_name(mut sl)
+    text_from(buf, n)
+}
+
+pub fn os_name() -> str needs { WinMetrics } {
+    let buf = std.bytes.Bytes.zeroed(512)
+    let sl = buf.slice_mut(0, 512)
+    let n = WinMetrics.dm_win_os_name(mut sl)
+    text_from(buf, n)
+}
+
+pub fn clock_mhz() -> Option<f32> needs { WinMetrics } {
+    let mhz = WinMetrics.dm_win_clock_mhz()
+    if mhz == 0 {
+        return .None
+    }
+    .Some(mhz.to_f32())
+}
+
+pub fn is_laptop() -> bool needs { WinMetrics } {
+    WinMetrics.dm_win_laptop() != 0
+}
+
+pub fn disks() -> Vec<devmon.model.Disk> needs { WinMetrics } {
+    let out: Vec<devmon.model.Disk> = []
+    let max_disks: u64 = 26
+    let stride: u64 = 16
+    let names = std.bytes.Bytes.zeroed(max_disks * stride)
+    let sizes = std.Vec.filled(max_disks * 2, 0u64)
+    let nsl = names.slice_mut(0, max_disks * stride)
+    let ssl = std.Vec.view_of_mut(mut sizes)
+    let n = WinMetrics.dm_win_disks(mut nsl, mut ssl)
+    for i in 0..n {
+        let k = i.to_u64()
+        let raw = names.view_range(k * stride, k * stride + stride)
+        let name = cstr(raw)
+        out.push(devmon.model.Disk { name, total: sizes[k * 2], used: sizes[k * 2 + 1] })
+    }
+    out
+}
+
+pub fn net_totals() -> (u64, u64) needs { WinMetrics } {
+    let out = std.Vec.filled(2, 0u64)
+    let sl = std.Vec.view_of_mut(mut out)
+    let n = WinMetrics.dm_win_net(mut sl)
+    if n < 2 {
+        return (0, 0)
+    }
+    (out[0], out[1])
+}
+
+priv fn cstr(raw: [u8]) -> str {
+    let n: u64 = 0
+    while n < raw.len() && raw[n] != 0u8 {
+        n += 1
+    }
+    if n == 0 {
+        return ""
+    }
+    std.text.from_utf8_lossy(raw[0..n])
+}
+
+pub fn processes() -> Vec<WinProc> needs { WinMetrics } {
+    let out: Vec<WinProc> = []
+    let max_procs: u64 = 512
+    let stride: u64 = 260
+    let names = std.bytes.Bytes.zeroed(max_procs * stride)
+    let rows = std.Vec.filled(max_procs * 3, 0u64)
+    let nsl = names.slice_mut(0, max_procs * stride)
+    let rsl = std.Vec.view_of_mut(mut rows)
+    let n = WinMetrics.dm_win_procs(mut nsl, mut rsl)
+    for i in 0..n {
+        let k = i.to_u64()
+        let base = k * stride
+        let name = cstr(names.view_range(base, base + 64))
+        let path = cstr(names.view_range(base + 64, base + stride))
+        out.push(WinProc {
+            pid: std.u64.to_u32(rows[k * 3])
+            name
+            mem: rows[k * 3 + 1]
+            cpu_100ns: rows[k * 3 + 2]
+            path
+        })
+    }
+    out
+}
+
+pub const NONE_U64: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+priv fn opt_u64(v: u64) -> Option<u64> {
+    if v == NONE_U64 {
+        .None
+    } else {
+        .Some(v)
+    }
+}
+
+priv fn opt_pct(v: u64) -> Option<f32> {
+    match opt_u64(v) {
+        .Some(x) => .Some(x.to_f64().to_f32() / 100.0)
+        .None => .None
+    }
+}
+
+/// NVML + NVAPI: usage, temperatures, memory, power, fan and clocks per card.
+pub fn gpus() -> Vec<devmon.model.Gpu> needs { WinMetrics } {
+    let out: Vec<devmon.model.Gpu> = []
+    let max_gpus: u64 = 8
+    let stride: u64 = 64
+    let names = std.bytes.Bytes.zeroed(max_gpus * stride)
+    let rows = std.Vec.filled(max_gpus * 10, 0u64)
+    let nsl = names.slice_mut(0, max_gpus * stride)
+    let rsl = std.Vec.view_of_mut(mut rows)
+    let n = WinMetrics.dm_win_gpus(mut nsl, mut rsl)
+    for i in 0..n {
+        let k = i.to_u64()
+        let r = k * 10
+        let raw = names.view_range(k * stride, k * stride + stride)
+        let name = cstr(raw)
+        let core = opt_pct(rows[r + 1])
+        let hotspot = opt_pct(rows[r + 2])
+        let mem_temp = opt_pct(rows[r + 3])
+        let hottest: Option<f32> = .None
+        match core {
+            .Some(v) => hottest = .Some(v)
+            .None => ()
+        }
+        match hotspot {
+            .Some(v) => match hottest {
+                .Some(h) => if v > h { hottest = .Some(v) }
+                .None => hottest = .Some(v)
+            }
+            .None => ()
+        }
+        match mem_temp {
+            .Some(v) => match hottest {
+                .Some(h) => if v > h { hottest = .Some(v) }
+                .None => hottest = .Some(v)
+            }
+            .None => ()
+        }
+        out.push(devmon.model.Gpu {
+            name
+            vendor: "nvidia"
+            usage: opt_pct(rows[r + 0])
+            temp: hottest
+            temp_core: core
+            temp_hotspot: hotspot
+            temp_mem: mem_temp
+            mem_used: opt_u64(rows[r + 4])
+            mem_total: opt_u64(rows[r + 5])
+            power: match opt_u64(rows[r + 6]) {
+                .Some(mw) => .Some(mw.to_f64().to_f32() / 1000.0)
+                .None => .None
+            }
+            power_limit: match opt_u64(rows[r + 7]) {
+                .Some(mw) => .Some(mw.to_f64().to_f32() / 1000.0)
+                .None => .None
+            }
+            fan: opt_u64(rows[r + 8]).map({ move v => v.to_f64().to_f32() })
+            clock_mhz: opt_u64(rows[r + 9]).map({ move v => v.to_f64().to_f32() })
+        })
+    }
+    out
+}
+
+/// Dedicated GPU memory per pid, from the same NVML session.
+pub fn gpu_procs() -> Map<u32, u64> needs { WinMetrics } {
+    let map: Map<u32, u64> = Map.new()
+    let cap: u64 = 256
+    let pids = std.Vec.filled(cap, 0u64)
+    let bytes = std.Vec.filled(cap, 0u64)
+    let psl = std.Vec.view_of_mut(mut pids)
+    let bsl = std.Vec.view_of_mut(mut bytes)
+    let n = WinMetrics.dm_win_gpu_procs(mut psl, mut bsl)
+    for i in 0..n {
+        let k = i.to_u64()
+        map.insert(std.u64.to_u32(pids[k]), bytes[k])
+    }
+    map
+}
+
+/// Cumulative bytes read and written across the physical drives.
+pub fn diskio_totals() -> (u64, u64) needs { WinMetrics } {
+    let out = std.Vec.filled(2, 0u64)
+    let sl = std.Vec.view_of_mut(mut out)
+    let n = WinMetrics.dm_win_diskio(mut sl)
+    if n < 2 {
+        return (0, 0)
+    }
+    (out[0], out[1])
+}
+
+/// Starts the notification-area icon on its background thread.
+pub fn tray_start() needs { WinMetrics } {
+    devmon.win.WinMetrics.dm_win_tray_start()
+}
+
+pub fn tray_ready() -> bool needs { WinMetrics } {
+    devmon.win.WinMetrics.dm_win_tray_ready() != 0
+}
+
+/// Action picked since the last call: 0 none, 1 show, 2 hide, 3 toggle LLM, 4 quit.
+pub fn tray_poll() -> i32 needs { WinMetrics } {
+    devmon.win.WinMetrics.dm_win_tray_poll()
+}
+
+pub fn tray_set_labels(show: str, hide: str, lstart: str, lstop: str, quit: str, llm_on: bool) needs { WinMetrics } {
+    let a = std.bytes.of_str(show)
+    let b = std.bytes.of_str(hide)
+    let c = std.bytes.of_str(lstart)
+    let d = std.bytes.of_str(lstop)
+    let e = std.bytes.of_str(quit)
+    let av = a.view_of()
+    let bv = b.view_of()
+    let cv = c.view_of()
+    let dv = d.view_of()
+    let ev = e.view_of()
+    devmon.win.WinMetrics.dm_win_tray_set_labels(av, bv, cv, dv, ev, if llm_on { 1 } else { 0 })
+}
+
+pub fn llm_running() -> bool needs { WinMetrics } {
+    devmon.win.WinMetrics.dm_win_llm_running() != 0
+}
+
+pub fn llm_start() needs { WinMetrics } {
+    devmon.win.WinMetrics.dm_win_llm_start()
+}
+
+pub fn llm_stop() needs { WinMetrics } {
+    devmon.win.WinMetrics.dm_win_llm_stop()
+}
+
+/// 1 this process owns the single-instance lock, 0 busy, -1 cannot lock.
+pub fn instance_claim(path: str) -> i32 needs { WinMetrics } {
+    let b = std.bytes.of_str(path)
+    let v = b.view_of()
+    devmon.win.WinMetrics.dm_win_instance_claim(v)
+}
+
+pub fn show_flag_write(path: str) needs { WinMetrics } {
+    let b = std.bytes.of_str(path)
+    let v = b.view_of()
+    devmon.win.WinMetrics.dm_win_show_flag_write(v)
+}
+
+pub fn show_flag_take(path: str) -> bool needs { WinMetrics } {
+    let b = std.bytes.of_str(path)
+    let v = b.view_of()
+    devmon.win.WinMetrics.dm_win_show_flag_take(v) != 0
+}
+
+pub fn window_minimize() needs { WinMetrics } {
+    let _ = devmon.win.WinMetrics.dm_win_window_minimize()
+}
+
+pub fn window_restore() needs { WinMetrics } {
+    let _ = devmon.win.WinMetrics.dm_win_window_restore()
+}
+
+pub fn set_topmost(on: bool) needs { WinMetrics } {
+    let _ = devmon.win.WinMetrics.dm_win_set_topmost(if on { 1 } else { 0 })
+}
+
+/// Lets Windows resize the borderless panel by dragging its edges.
+pub fn enable_resize() needs { WinMetrics } {
+    let _ = devmon.win.WinMetrics.dm_win_enable_resize()
+}
+
+/// Current window origin and client size in logical points.
+pub fn logical_rect() -> (f32, f32, f32, f32) needs { WinMetrics } {
+    let buf = [0u64, 0u64, 0u64, 0u64]
+    let _ = devmon.win.WinMetrics.dm_win_logical_rect(mut buf)
+    let x = (buf[0] - 0x80000000u64).to_f32() / 1000.0
+    let y = (buf[1] - 0x80000000u64).to_f32() / 1000.0
+    let w = buf[2].to_f32() / 1000.0
+    let h = buf[3].to_f32() / 1000.0
+    (x, y, w, h)
+}

@@ -1,0 +1,138 @@
+namespace devmon.ssh
+
+// SSH polling: run ssh on the target, let the agent print one JSON snapshot on
+// stdout and parse it. Rust spawns the command on a worker thread; here the
+// child is started with CreateProcess and polled from the frame loop
+// (win_metrics.c), so a slow host never blocks the window.
+
+pub const TIMEOUT_MS: u64 = 12_000
+pub const DEFAULT_COMMAND: str = "devmon-agent --once"
+
+pub enum Outcome {
+    Pending
+    Done { ok: bool, text: str }
+}
+
+pub struct Job {
+    pub id: str = ""
+    pub target: str = ""
+    pub port: u16 = 0
+    pub command: str = ""
+    pub poll_ms: u64 = 2000
+    pub phase: u8 = 0
+    pub handle: i32 = -1
+    pub started_ms: u64 = 0
+    pub next_ms: u64 = 0
+}
+
+pub fn Job.new(id: str, target: str, port: u16, command: str, poll_ms: u64) -> Job {
+    Job { id: id.clone(), target: target.clone(), port, command: command.clone(), poll_ms }
+}
+
+pub fn busy(jobs: Vec<Job>) -> bool {
+    for j in jobs {
+        if j.phase != 0u8 { return true }
+    }
+    false
+}
+
+pub fn close(mut j: Job) needs { devmon.win.WinMetrics } {
+    if j.handle >= 0 {
+        devmon.win.WinMetrics.dm_win_ssh_close(j.handle)
+        j.handle = -1
+    }
+    j.phase = 0u8
+}
+
+/// Starts one ssh poll for \`j\`. The child runs hidden in the background;
+/// the caller polls \`pump\` until it answers \`.Done\`.
+pub fn begin(mut j: Job, now_ms: u64) -> Outcome needs { devmon.win.WinMetrics } {
+    close(mut j)
+    let tb = std.bytes.of_str(j.target)
+    let cb = std.bytes.of_str(j.command)
+    let h = devmon.win.WinMetrics.dm_win_ssh_start(tb.view_of(), cb.view_of(), j.port.to_i32())
+    if h < 0 {
+        let ebuf = std.bytes.Bytes.zeroed(512)
+        let esl = ebuf.slice_mut(0, 512)
+        let n = devmon.win.WinMetrics.dm_win_ssh_last_error(mut esl)
+        if n > 0 {
+            let msg = std.text.from_utf8_lossy(ebuf.view_range(0, n.to_u64()))
+            return Outcome.Done { ok: false, text: "cannot run ssh: ${msg}" }
+        }
+        return Outcome.Done { ok: false, text: "cannot run ssh" }
+    }
+    j.handle = h
+    j.phase = 1u8
+    j.started_ms = now_ms
+    Outcome.Pending
+}
+
+/// Reads the child's output once it exits and extracts the JSON snapshot the
+/// same way the Rust widget does: from the first \`{\` to the last \`}\`.
+pub fn pump(mut j: Job, now_ms: u64, lang: devmon.text.Language) -> Outcome needs { devmon.win.WinMetrics } {
+    if j.phase == 0u8 {
+        return Outcome.Pending
+    }
+    if now_ms >= j.started_ms + TIMEOUT_MS {
+        close(mut j)
+        return Outcome.Done { ok: false, text: devmon.text.t(lang, "ssh did not answer in time") }
+    }
+    let st = devmon.win.WinMetrics.dm_win_ssh_pump(j.handle)
+    if st < 0 {
+        close(mut j)
+        return Outcome.Done { ok: false, text: devmon.text.t(lang, "ssh failed") }
+    }
+    if st == 0 {
+        return Outcome.Pending
+    }
+    let on = devmon.win.WinMetrics.dm_win_ssh_out_len(j.handle)
+    let ob = std.bytes.Bytes.zeroed(on)
+    if on > 0u64 {
+        let osl = ob.slice_mut(0, on)
+        let _ = devmon.win.WinMetrics.dm_win_ssh_out_copy(j.handle, mut osl)
+    }
+    let en = devmon.win.WinMetrics.dm_win_ssh_err_len(j.handle)
+    let eb = std.bytes.Bytes.zeroed(en)
+    if en > 0u64 {
+        let esl2 = eb.slice_mut(0, en)
+        let _ = devmon.win.WinMetrics.dm_win_ssh_err_copy(j.handle, mut esl2)
+    }
+    close(mut j)
+    let stdout = std.bytes.Bytes.into_str_lossy(move ob)
+    let stderr = std.bytes.Bytes.into_str_lossy(move eb)
+    let startv: Option<u64> = try {
+        .Some(stdout.find("{")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    match startv {
+        .None => {
+            let msg = stderr.trim()
+            if msg.len() == 0 {
+                return Outcome.Done { ok: false, text: devmon.text.t(lang, "the agent did not return JSON") }
+            }
+            let last = msg.clone()
+            for line in msg.lines() {
+                if line.len() > 0 { last = line.clone() }
+            }
+            Outcome.Done { ok: false, text: last }
+        }
+        .Some(start) => {
+            let endv: Option<u64> = try {
+                .Some(stdout.rfind("}")?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            match endv {
+                .Some(e) => {
+                    if e < start {
+                        return Outcome.Done { ok: false, text: devmon.text.t(lang, "the agent returned a truncated response") }
+                    }
+                    let json = stdout[start..(e + 1u64)].clone()
+                    Outcome.Done { ok: true, text: json }
+                }
+                .None => Outcome.Done { ok: false, text: devmon.text.t(lang, "the agent returned a truncated response") }
+            }
+        }
+    }
+}

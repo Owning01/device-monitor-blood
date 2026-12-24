@@ -1,0 +1,85 @@
+namespace devmon.app.theme
+
+// Visual language copied from the Rust widget (devmon.app.theme.rs): near-black page,
+// #1a1a19 cards, 10% white borders, blue/orange/green series.
+
+pub fn page() -> ui.Color { ui.Color.srgb(0x0d, 0x0d, 0x0d, 1.0) }
+pub fn surface1() -> ui.Color { ui.Color.srgb(0x1a, 0x1a, 0x19, 1.0) }
+pub fn surface2() -> ui.Color { ui.Color.srgb(0x23, 0x23, 0x21, 1.0) }
+pub fn hover() -> ui.Color { ui.Color.srgb(0x2c, 0x2c, 0x2a, 1.0) }
+pub fn text() -> ui.Color { ui.Color.srgb(0xf0, 0xef, 0xec, 1.0) }
+pub fn text2() -> ui.Color { ui.Color.srgb(0xc3, 0xc2, 0xb7, 1.0) }
+pub fn muted() -> ui.Color { ui.Color.srgb(0x89, 0x87, 0x81, 1.0) }
+pub fn grid() -> ui.Color { ui.Color.srgb(0x2c, 0x2c, 0x2a, 1.0) }
+pub fn axis() -> ui.Color { ui.Color.srgb(0x38, 0x38, 0x35, 1.0) }
+pub fn cpu() -> ui.Color { ui.Color.srgb(0x39, 0x87, 0xe5, 1.0) }
+pub fn gpu() -> ui.Color { ui.Color.srgb(0xd9, 0x59, 0x26, 1.0) }
+pub fn mem() -> ui.Color { ui.Color.srgb(0x19, 0x9e, 0x70, 1.0) }
+pub fn good() -> ui.Color { ui.Color.srgb(0x0c, 0xa3, 0x0c, 1.0) }
+pub fn warning() -> ui.Color { ui.Color.srgb(0xfa, 0xb2, 0x19, 1.0) }
+pub fn serious() -> ui.Color { ui.Color.srgb(0xec, 0x83, 0x5a, 1.0) }
+pub fn critical() -> ui.Color { ui.Color.srgb(0xd0, 0x3b, 0x3b, 1.0) }
+pub fn accent() -> ui.Color { ui.Color.srgb(0x90, 0x85, 0xe9, 1.0) }
+pub fn close_red() -> ui.Color { ui.Color.srgb(0xc4, 0x2b, 0x1c, 1.0) }
+/// Card and window hairlines. The original egui theme passes
+/// `from_rgba_premultiplied(255, 255, 255, 26)`, which renders as a solid
+/// white 1 pt line; matching it keeps the two widgets visually identical.
+pub fn border() -> ui.Color { ui.Color.srgb(255, 255, 255, 1.0) }
+pub fn transparent() -> ui.Color { ui.Color.clear() }
+
+pub fn temp_color(celsius: f32) -> ui.Color {
+    if celsius >= 85.0 {
+        critical()
+    } else if celsius >= 75.0 {
+        serious()
+    } else if celsius >= 60.0 {
+        warning()
+    } else {
+        good()
+    }
+}
+
+/// "Hot" / "Warm" suffix for the temp pill, or empty.
+pub fn temp_word(celsius: f32) -> str {
+    if celsius >= 85.0 {
+        "Hot"
+    } else if celsius >= 60.0 {
+        "Warm"
+    } else {
+        ""
+    }
+}
+
+/// Simulated letter spacing for the small uppercase labels.
+pub fn tracked(text: str) -> str {
+    let up = std.text.upper(text)
+    let out = ""
+    let n: u64 = 0
+    let len = up.len()
+    while n < len {
+        let b = up.byte(n)
+        // Walk whole code points so an accented letter is not cut in half.
+        let step: u64 = if b < 0x80u8 { 1 } else if b < 0xE0u8 { 2 } else if b < 0xF0u8 { 3 } else { 4 }
+        if n > 0 {
+            out.push("\u{2009}")
+        }
+        let end = if n + step < len { n + step } else { len }
+        out.push(up[n..end])
+        n += step
+    }
+    out
+}
+
+// ---- styles ---------------------------------------------------------------
+
+pub fn text_style(size: f32, color: ui.Color) -> ui.Style {
+    ui.Style.plain().with_color(color).with_font(ui.Font.sized(size, ui.FACE_REGULAR))
+}
+
+pub fn semi_style(size: f32, color: ui.Color) -> ui.Style {
+    ui.Style.plain().with_color(color).with_font(ui.Font.sized(size, ui.FACE_SEMIBOLD))
+}
+
+pub fn mono_style(size: f32, color: ui.Color) -> ui.Style {
+    ui.Style.plain().with_color(color).with_font(ui.Font.sized(size, ui.FACE_MONO))
+}

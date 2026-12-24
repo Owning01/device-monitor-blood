@@ -2,8 +2,9 @@ Package {
     name: "devmon.app"
     version: "0.1.0"
     entry: "devmon.app.main"
+    ffi: .Some { value: Ffi { symbols: ["dm_win_*"] } }
     deps: [
-        Dep { name: "devmon", source: .Path { path: "../devmon" } }
+        Dep { name: "devmon", source: .Path { path: "../devmon" }, allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
     ]

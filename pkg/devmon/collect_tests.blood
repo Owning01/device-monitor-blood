@@ -81,7 +81,7 @@ test "df_keeps_real_filesystems" {
 }
 
 test "a_full_sample_reads_proc_from_the_file_system" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, devmon.win.WinMetrics } {
         std.sys.Fs.make_dir_all("/proc/1")?
         std.sys.Fs.make_dir_all("/proc/net")?
         std.sys.Fs.make_dir_all("/proc/sys/kernel")?

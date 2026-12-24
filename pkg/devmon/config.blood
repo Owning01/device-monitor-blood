@@ -225,7 +225,7 @@ pub fn config_dir() -> str needs { std.sys.Env } {
     match std.os.target() {
         .Windows => {
             let appdata = std.sys.Env.var("APPDATA") ?? "."
-            std.path.join(appdata, "devmon-widget")
+            std.path.join(appdata, "devmon-blood")
         }
         _ => {
             let base = match std.sys.Env.var("XDG_CONFIG_HOME") {

@@ -104,6 +104,7 @@ pub fn t(lang: Language, english: str) -> str {
         "Cancel" => "Cancelar"
         "No process matches that name" => "Ningún proceso coincide con ese nombre"
         "Right click a process to end it or open its folder" => "Clic derecho en un proceso para terminarlo o abrir su carpeta"
+        "Click a process to end it or open its folder" => "Clic en un proceso para terminarlo o abrir su carpeta"
         "Peak is the highest value since the agent started" => "Pico es el valor más alto desde que arrancó el agente"
         "Open file location" => "Abrir ubicación"
         "Windows keeps this one running" => "Windows mantiene este proceso vivo"

@@ -1,0 +1,278 @@
+namespace devmon.app.editor
+
+// Layout editor side panel (editor.rs): 250pt wide on the right, SURFACE1 with
+// rounded outer corners, listing every block and caption of the card with a
+// switch and a rename field. Edits apply (and save) as you type.
+
+pub const WIDTH: f32 = 250.0
+pub const LIST_TOP: f32 = 130.0
+pub const FIELD_W: f32 = 82.0
+pub const FIELD_H: f32 = 28.0
+
+pub fn entry_count() -> u64 { 17u64 }
+
+pub fn entry_key(i: u64) -> str {
+    match i {
+        0 => "gauges.cpu"
+        1 => "gauges.gpu"
+        2 => "gauges.mem"
+        3 => "chart"
+        4 => "stat.cpu"
+        5 => "stat.power"
+        6 => "stat.gpu"
+        7 => "stat.vram"
+        8 => "stat.network"
+        9 => "stat.disk"
+        10 => "stat.vps.battery"
+        11 => "stat.vps.charge"
+        12 => "stat.vps.disk"
+        13 => "stat.vps.ports"
+        14 => "stat.vps.services"
+        15 => "stat.vps.debian"
+        _ => "details"
+    }
+}
+
+pub fn entry_name(i: u64) -> str {
+    match i {
+        0 => "CPU gauge"
+        1 => "GPU gauge"
+        2 => "Memory gauge"
+        3 => "Chart"
+        4 => "CPU line"
+        5 => "Power line"
+        6 => "GPU line"
+        7 => "VRAM line"
+        8 => "Network line"
+        9 => "Disk line"
+        10 => "Battery line"
+        11 => "Charge line"
+        12 => "Free disk line"
+        13 => "Open ports line"
+        14 => "Services line"
+        15 => "Debian line"
+        _ => "Details"
+    }
+}
+
+/// Default caption, or "" for a block that has no text of its own.
+pub fn entry_caption(i: u64) -> str {
+    match i {
+        0 => "CPU"
+        1 => "GPU"
+        2 => "Memory"
+        3 => ""
+        4 => "CPU"
+        5 => "Power"
+        6 => "GPU"
+        7 => "VRAM"
+        8 => "Network"
+        9 => "Disk I/O"
+        10 => "Battery"
+        11 => "Charging"
+        12 => "Free disk"
+        13 => "Open ports"
+        14 => "Services"
+        15 => "Debian"
+        _ => "Details"
+    }
+}
+
+/// Group header printed above this entry, or "" when it continues a group.
+pub fn entry_group(i: u64) -> str {
+    match i {
+        0 => "Gauges"
+        3 => "Chart"
+        4 => "Stats"
+        10 => "VPS"
+        16 => "Details"
+        _ => ""
+    }
+}
+
+/// Row top in list-content coordinates (relative to the list viewport top).
+pub fn entry_top(i: u64) -> f32 {
+    match i {
+        0 => 38.8
+        1 => 78.0
+        2 => 117.2
+        3 => 190.8
+        4 => 252.4
+        5 => 291.6
+        6 => 330.8
+        7 => 370.0
+        8 => 409.2
+        9 => 448.4
+        10 => 512.9
+        11 => 552.1
+        12 => 591.3
+        13 => 630.5
+        14 => 669.7
+        15 => 708.9
+        _ => 774.2
+    }
+}
+
+/// Group header center in list-content coordinates.
+pub fn group_center(i: u64) -> f32 {
+    match i {
+        0 => 22.4
+        3 => 168.8
+        4 => 236.8
+        10 => 497.3
+        _ => 758.6
+    }
+}
+
+pub fn content_h() -> f32 { 812.0 }
+
+pub fn max_scroll(s: devmon.app.State) -> f32 {
+    let vh = list_h(s.win_h)
+    let ch = content_h()
+    if ch > vh { ch - vh } else { 0.0 }
+}
+
+pub fn list_h(win_h: f32) -> f32 {
+    let b = win_h - 46.0 - LIST_TOP
+    if b < 40.0 { 40.0 } else { b }
+}
+
+pub fn draw(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State) {
+    let lang = s.cfg.language
+    let win_w = s.win_w
+    let win_h = s.win_h
+    let px0 = win_w - WIDTH
+    // Background with rounded outer corners, inset 8pt vertically.
+    let bgst = v.style(ui.Style {
+        bg: .Some(devmon.app.theme.surface1())
+        radii: .Some(ui.CornerRadii { tl: 0.0, tr: 10.0, br: 10.0, bl: 0.0 })
+        ..ui.Style.plain()
+    })
+    devmon.app.uix.rect_at(mut v, "ed-bg", px0, 44.0 + 8.0, WIDTH, win_h - 44.0 - 16.0, bgst)
+    let ln = v.style(ui.Style.plain().with_bg(devmon.app.theme.border()))
+    devmon.app.uix.rect_at(mut v, "ed-vline", px0, 44.0, 1.0, win_h - 44.0, ln)
+
+    let ix = px0 + 14.0
+    // header
+    devmon.app.uix.text_left_center(mut v, "ed-title", ix, 70.5, 180.0, devmon.text.t(lang, "Layout"), 14.0, ui.FACE_SEMIBOLD, devmon.app.theme.text())
+    devmon.app.widgets.close_button(mut v, "ed-close", px0 + WIDTH - 14.0 - 22.0, 56.0, 22.0, devmon.app.Msg.CloseLayout)
+    // subtitle, wrapped to the 222pt inner width
+    let sub = devmon.text.t(lang, "Hide or rename anything on the card. Changes apply as you type.")
+    let lines = devmon.app.uix.wrap_lines(mut v, sub, 10.5, ui.FACE_REGULAR, 222.0)
+    let sy = 95.6
+    let k: u64 = 0
+    for ln2 in lines {
+        devmon.app.uix.text_left_center(mut v, "ed-sub-${k}", ix, sy + 6.98 + k.to_f32() * 13.97, 222.0, ln2, 10.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+        k += 1
+    }
+
+    // Scrollable list: a native scroll column (wheel, clipping and offset live in the engine).
+    let lh = list_h(win_h)
+    let pad = ui.Insets { left: ix, top: LIST_TOP, right: 0.0, bottom: 0.0 }
+    v.col("ed-list-wrap", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.scroll("ed-list", ui.Box { w: ui.Sizing.Fixed { pt: 222.0 }, h: ui.Sizing.Fixed { pt: lh } }, { mut v =>
+            v.stack("ed-inner", ui.Box { w: ui.Sizing.Fixed { pt: 222.0 }, h: ui.Sizing.Fixed { pt: content_h() } }, { mut v =>
+                list_body(mut v, s)
+            })
+        })
+    })
+
+    // footer
+    let fy = win_h - 42.0
+    let rl = devmon.text.t(lang, "Restore")
+    let rw = devmon.app.widgets.btn_w(mut v, rl)
+    devmon.app.widgets.button(mut v, "ed-restore", ix, fy, rw, rl, 1u8, devmon.app.Msg.LayoutRestore)
+    let dl = devmon.text.t(lang, "Done")
+    let dw = devmon.app.widgets.btn_w(mut v, dl)
+    devmon.app.widgets.button(mut v, "ed-done", px0 + WIDTH - 14.0 - dw, fy, dw, dl, 0u8, devmon.app.Msg.CloseLayout)
+}
+
+priv fn list_body(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State) {
+    let lang = s.cfg.language
+    let n = entry_count()
+    for i in 0..n {
+        let g = entry_group(i)
+        if g != "" {
+            let gc = group_center(i)
+            let gt = std.text.upper(devmon.text.t(lang, g))
+            devmon.app.uix.text_left_center(mut v, "ed-grp-${i}", 0.0, gc, 200.0, gt, 9.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+        }
+        let key = entry_key(i)
+        let top = entry_top(i)
+        let cap = entry_caption(i)
+        let has_field = cap != ""
+        let row_h = if has_field { FIELD_H } else { 22.0 }
+        let shown = s.cfg.layout.shows(key)
+        let sw_y = top + (row_h - 22.0) * 0.5
+        let sw_key = "ed-sw-${i}"
+        // switch without message: toggle through its own input handler
+        let plain = v.style(ui.Style.plain())
+        devmon.app.uix.box_at(mut v, sw_key, 0.0, sw_y, 38.0, 22.0, plain, |mut _v| ())
+        v.on_click(devmon.app.Msg.LayoutToggle { ix: i })
+        let track = if shown { devmon.app.theme.accent() } else { devmon.app.theme.grid() }
+        let trst = v.style(ui.Style.plain().with_bg(track).with_radius(11.0))
+        devmon.app.uix.rect_at(mut v, "${sw_key}-tr", 0.0, sw_y, 38.0, 22.0, trst)
+        let kx = if shown { 27.0 } else { 11.0 }
+        let kc = if shown { ui.Color.srgb(255, 255, 255, 1.0) } else { devmon.app.theme.text2() }
+        devmon.app.uix.canvas_at(mut v, "${sw_key}-kn", 0.0, sw_y, 38.0, 22.0, |mut c| {
+            devmon.app.paint.disc(mut c, kx, 11.0, 8.0, kc)
+        })
+        let name = devmon.text.t(lang, entry_name(i))
+        let ink = if shown { devmon.app.theme.text2() } else { devmon.app.theme.muted() }
+        let full = v.measure_text(name, ui.Font.sized(11.5, ui.FACE_REGULAR))
+        devmon.app.uix.text_left_center(mut v, "ed-nm-${i}", 44.0, top + row_h * 0.5, full + 4.0, name, 11.5, ui.FACE_REGULAR, ink)
+        if has_field {
+            let fid = 1 + i.to_i64()
+            let focused = s.focus_id == fid
+            let cur = s.cfg.layout.label(key, "")
+            let fx0 = 222.0 - FIELD_W
+            let need = 44.0 + full + 6.0
+            let fx = if need > fx0 { need } else { fx0 }
+            let fw = if 222.0 - fx < FIELD_W { 222.0 - fx } else { FIELD_W }
+            field(mut v, "ed-fd-${i}", fx, top, fw, FIELD_H, cur, devmon.text.t(lang, cap), focused, fid, 11.0, 6.0)
+        }
+    }
+}
+
+/// Single-line text field with live editing: clicking focuses it and sends
+/// Msg.FocusField; while focused the node receives committed text and keys.
+pub fn field(mut v: ui.View<devmon.app.Msg>, key: str, x: f32, y: f32, w: f32, h: f32, value: str, hint: str, focused: bool, id: i64, size: f32, pad_x: f32) {
+    let plain = v.style(ui.Style.plain())
+    devmon.app.uix.input_box(mut v, key, x, y, w, h, plain, |move e| {
+        match e.kind {
+            .Down { button: _, clicks: _ } => .Send(devmon.app.Msg.FocusField { id: id }),
+            .Text { text } => .Send(devmon.app.Msg.FieldText { text: text }),
+            .Key { key: k, repeat: _ } => {
+                match k {
+                    .Backspace => .Send(devmon.app.Msg.FieldBackspace)
+                    .Delete => .Send(devmon.app.Msg.FieldBackspace)
+                    .Enter => .Send(devmon.app.Msg.FieldDone)
+                    // Let Escape bubble to the window shortcut so the modal or
+                    // editor closes even while a field has focus (like egui).
+                    .Escape => .Pass
+                    _ => .Pass
+                }
+            }
+            _ => .Pass
+        }
+    })
+    let border = if focused { devmon.app.theme.text() } else { devmon.app.theme.border() }
+    let fst = v.style(ui.Style.plain().with_bg(ui.Color.srgb(0x0b, 0x0b, 0x0b, 1.0)).with_radius(4.0).with_border(1.0, border))
+    devmon.app.uix.rect_at(mut v, "${key}-bg", x, y, w, h, fst)
+    let cy = y + h * 0.5
+    let tw = w - pad_x * 2.0
+    if value.is_empty() {
+        devmon.app.uix.text_left_center(mut v, "${key}-hint", x + pad_x, cy, tw, hint, size, ui.FACE_REGULAR, devmon.app.theme.muted())
+    } else {
+        devmon.app.uix.text_left_center(mut v, "${key}-val", x + pad_x, cy, tw, value, size, ui.FACE_REGULAR, devmon.app.theme.text())
+    }
+    if focused {
+        let font = ui.Font.sized(size, ui.FACE_REGULAR)
+        let vw = v.measure_text(value, font)
+        let cx = x + pad_x + vw + 0.5
+        let maxx = x + w - 4.0
+        let cxx = if cx > maxx { maxx } else { cx }
+        let care = v.style(ui.Style.plain().with_bg(devmon.app.theme.text()))
+        devmon.app.uix.rect_at(mut v, "${key}-caret", cxx, y + 5.0, 1.0, h - 10.0, care)
+    }
+}

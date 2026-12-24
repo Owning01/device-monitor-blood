@@ -1,0 +1,542 @@
+namespace devmon.app.processes
+
+// Processes dialog (processes.rs): grouped or per-process rows sorted by CPU,
+// memory or name, live search, right-click menu to end a task or reveal its
+// executable, and the inline confirmation bar.
+
+pub struct PRow {
+    pub pids: Vec<u32> = []
+    pub exe: Option<str> = .None
+    pub name: str = ""
+    pub count: u64 = 1
+    pub cpu: f32 = 0.0
+    pub cpu_peak: f32 = 0.0
+    pub mem: u64 = 0
+    pub mem_peak: u64 = 0
+    pub gpu_mem: Option<u64> = .None
+}
+
+/// Saturating u64 sum (Blood traps on overflow; Rust uses saturating_add).
+pub fn add_sat(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+pub fn dup(r: PRow) -> PRow {
+    PRow {
+        pids: r.pids.clone()
+        exe: r.exe.clone()
+        name: r.name.clone()
+        count: r.count
+        cpu: r.cpu
+        cpu_peak: r.cpu_peak
+        mem: r.mem
+        mem_peak: r.mem_peak
+        gpu_mem: r.gpu_mem
+    }
+}
+
+pub fn protected(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    match n {
+        "system" => true
+        "registry" => true
+        "memory compression" => true
+        "smss.exe" => true
+        "csrss.exe" => true
+        "wininit.exe" => true
+        "services.exe" => true
+        "lsass.exe" => true
+        "winlogon.exe" => true
+        "device monitor.exe" => true
+        "devmon-widget.exe" => true
+        "device monitor blood.exe" => true
+        _ => false
+    }
+}
+
+pub fn window_title(r: PRow) -> str {
+    if r.count > 1 {
+        let n = r.count
+        "${r.name} ×${n}"
+    } else {
+        r.name.clone()
+    }
+}
+
+priv fn str_less(a: str, b: str) -> bool {
+    let n = a.len()
+    let m = b.len()
+    let k = if n < m { n } else { m }
+    let i: u64 = 0
+    while i < k {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x < y { return true }
+        if x > y { return false }
+        i += 1u64
+    }
+    n < m
+}
+
+priv fn before(a: PRow, b: PRow, sort: u8) -> bool {
+    if sort == 0u8 {
+        if a.cpu > b.cpu { return true }
+        if a.cpu < b.cpu { return false }
+        if a.cpu_peak > b.cpu_peak { return true }
+        if a.cpu_peak < b.cpu_peak { return false }
+        return a.mem > b.mem
+    } else if sort == 1u8 {
+        if a.mem > b.mem { return true }
+        if a.mem < b.mem { return false }
+        if a.mem_peak > b.mem_peak { return true }
+        if a.mem_peak < b.mem_peak { return false }
+        return a.cpu > b.cpu
+    } else {
+        let la = std.text.ascii_lower_str(a.name)
+        let lb = std.text.ascii_lower_str(b.name)
+        if str_less(la, lb) { return true }
+        if str_less(lb, la) { return false }
+        if a.cpu > b.cpu { return true }
+        if a.cpu < b.cpu { return false }
+        return a.name.len() < b.name.len()
+    }
+}
+
+/// Rows for the dialog: grouped by name when asked, filtered by the search
+/// box, ordered by the chosen column (reversed when ascending).
+pub fn table(s: devmon.app.State) -> Vec<PRow> {
+    let out: Vec<PRow> = []
+    let idx = s.processes_ix
+    if idx < 0 { return out }
+    let ix = idx.to_u64()
+    if ix >= s.devices.len() { return out }
+    let snap = s.devices[ix].snapshot
+    let procs: Vec<devmon.model.Process> = match snap {
+        .Some(sn) => sn.processes.clone()
+        .None => return out
+    }
+    let q = std.text.ascii_lower_str(std.text.trim(s.proc_search))
+    let has_q = q.len() > 0
+    if s.proc_grouped {
+        for p in procs {
+            let nm = p.name.clone()
+            let lname = std.text.ascii_lower_str(nm)
+            let pass = if has_q { std.text.contains(lname, q) } else { true }
+            if pass {
+                let j: u64 = 0
+                let hit: i64 = -1
+                while j < out.len() {
+                    if out[j].name == nm { hit = j.to_i64() }
+                    j += 1u64
+                }
+                if hit >= 0 {
+                    let k = hit.to_u64()
+                    out[k].count += 1
+                    out[k].pids.push(p.pid)
+                    match out[k].exe.clone() {
+                        .None => out[k].exe = p.exe.clone()
+                        .Some(_) => ()
+                    }
+                    out[k].cpu += p.cpu
+                    out[k].cpu_peak += p.cpu_peak
+                    out[k].mem = add_sat(out[k].mem, p.mem)
+                    out[k].mem_peak = add_sat(out[k].mem_peak, p.mem_peak)
+                    match (out[k].gpu_mem, p.gpu_mem) {
+                        (.Some(a), .Some(b)) => out[k].gpu_mem = .Some(add_sat(a, b))
+                        (.Some(a), .None) => out[k].gpu_mem = .Some(a)
+                        (.None, o) => out[k].gpu_mem = o
+                    }
+                } else {
+                    let pids: Vec<u32> = []
+                    pids.push(p.pid)
+                    out.push(PRow {
+                        pids: pids
+                        exe: p.exe.clone()
+                        name: nm.clone()
+                        count: 1
+                        cpu: p.cpu
+                        cpu_peak: p.cpu_peak
+                        mem: p.mem
+                        mem_peak: p.mem_peak
+                        gpu_mem: p.gpu_mem
+                    })
+                }
+            }
+        }
+    } else {
+        for p in procs {
+            let nm = p.name.clone()
+            let lname = std.text.ascii_lower_str(nm)
+            let pass = if has_q { std.text.contains(lname, q) } else { true }
+            if pass {
+                let pids: Vec<u32> = []
+                pids.push(p.pid)
+                out.push(PRow {
+                    pids: pids
+                    exe: p.exe.clone()
+                    name: nm.clone()
+                    count: 1
+                    cpu: p.cpu
+                    cpu_peak: p.cpu_peak
+                    mem: p.mem
+                    mem_peak: p.mem_peak
+                    gpu_mem: p.gpu_mem
+                })
+            }
+        }
+    }
+    let n = out.len()
+    let used: Vec<bool> = []
+    let i: u64 = 0
+    while i < n { used.push(false); i += 1u64 }
+    let sorted: Vec<PRow> = []
+    let pass_n: u64 = 0
+    while pass_n < n {
+        let best: i64 = -1
+        let j: u64 = 0
+        while j < n {
+            if !used[j] {
+                if best < 0 {
+                    best = j.to_i64()
+                } else if before(out[j], out[best.to_u64()], s.proc_sort) {
+                    best = j.to_i64()
+                }
+            }
+            j += 1u64
+        }
+        let b = best.to_u64()
+        used[b] = true
+        sorted.push(dup(out[b]))
+        pass_n += 1u64
+    }
+    if s.proc_asc {
+        let rev: Vec<PRow> = []
+        let k = n
+        while k > 0 {
+            k -= 1u64
+            rev.push(dup(sorted[k]))
+        }
+        return rev
+    }
+    sorted
+}
+
+/// Number of rows before the search box filters them out.
+pub fn unfiltered_len(s: devmon.app.State) -> u64 {
+    let idx = s.processes_ix
+    if idx < 0 { return 0u64 }
+    let ix = idx.to_u64()
+    if ix >= s.devices.len() { return 0u64 }
+    let snap = s.devices[ix].snapshot
+    let procs: Vec<devmon.model.Process> = match snap {
+        .Some(sn) => sn.processes.clone()
+        .None => return 0u64
+    }
+    if !s.proc_grouped { return procs.len() }
+    let names: Vec<str> = []
+    for p in procs {
+        let j: u64 = 0
+        let seen = false
+        while j < names.len() {
+            if names[j] == p.name { seen = true }
+            j += 1u64
+        }
+        if !seen { names.push(p.name.clone()) }
+    }
+    names.len()
+}
+
+pub fn pick(s: devmon.app.State, ix: u64) -> PRow {
+    let t = table(s)
+    if ix < t.len() {
+        return dup(t[ix])
+    }
+    PRow {}
+}
+
+pub fn scroll_h(win_h: f32) -> f32 {
+    std.num.clamp(win_h - 300.0, 140.0, 520.0)
+}
+
+pub fn max_scroll(s: devmon.app.State) -> f32 {
+    let n = table(s).len().to_f32()
+    let content = 4.0 + n * 30.4
+    let vh = scroll_h(s.win_h)
+    if content > vh { content - vh } else { 0.0 }
+}
+
+pub fn panel_w(win_w: f32) -> f32 {
+    std.num.clamp(win_w - 48.0, 260.0, 540.0) + 42.0
+}
+
+/// Draws the dialog. Caller checks processes_ix validity.
+pub fn draw(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State) {
+    let win_w = s.win_w
+    let win_h = s.win_h
+    let width = std.num.clamp(win_w - 48.0, 260.0, 540.0)
+    let pending_h: f32 = if s.proc_pending { 42.0 } else { 0.0 }
+    let scroll_hv = scroll_h(win_h)
+    let mh = 171.0 + scroll_hv + 92.2 + pending_h
+    let mw = width + 42.0
+    let mx = (win_w - mw) * 0.5
+    let my = (win_h - mh) * 0.5
+
+    devmon.app.widgets.modal_backdrop(mut v, win_w, win_h)
+    devmon.app.widgets.modal_panel(mut v, "procs-modal", mx, my, mw, mh, { mut v =>
+        body(mut v, s, mx, my, mw, width, mh)
+    })
+
+    if s.proc_menu_on {
+        draw_ctx_menu(mut v, s)
+    }
+}
+
+priv fn draw_ctx_menu(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State) {
+    let lang = s.cfg.language
+    let win_w = s.win_w
+    let win_h = s.win_h
+    let plain = v.style(ui.Style.plain())
+    devmon.app.uix.box_at(mut v, "pr-menu-backdrop", 0.0, 0.0, win_w, win_h, plain, |mut _v| ())
+    v.on_click(devmon.app.Msg.ProcMenuClose)
+    let items_h: f32 = if s.proc_menu_protected { 22.0 + 2.0 + 26.0 } else { 26.0 + 2.0 + 26.0 }
+    let pmw = 190.0 + 14.0
+    let pmh = 2.0 + 12.0 + items_h
+    let tx = s.proc_menu_x + 1.0
+    let ty = s.proc_menu_y + 1.0
+    let px = if tx + pmw > win_w - 2.0 { win_w - 2.0 - pmw } else if tx < 2.0 { 2.0 } else { tx }
+    let py = if ty + pmh > win_h - 2.0 { win_h - 2.0 - pmh } else if ty < 2.0 { 2.0 } else { ty }
+    let pst = v.style(ui.Style {
+        bg: .Some(devmon.app.theme.surface1())
+        radius: 6.0
+        border_w: 1.0
+        border: .Some(devmon.app.theme.border())
+        shadow_blur: 18.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.588
+        ..ui.Style.plain()
+    })
+    let pad = ui.Insets { left: px, top: py, right: 0.0, bottom: 0.0 }
+    v.col("pr-ctx", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.col("pm", ui.Box { w: ui.Sizing.Fixed { pt: pmw }, h: ui.Sizing.Fixed { pt: pmh }, style: pst }, |mut _v| ())
+    })
+    v.on_click(devmon.app.Msg.Noop)
+    let ix0 = px + 7.0
+    let iw = 190.0
+    let y = py + 7.0
+    if s.proc_menu_protected {
+        devmon.app.uix.text_left_center(mut v, "pr-ctx-prot", ix0 + 10.0, y + 9.5, iw - 12.0, devmon.text.t(lang, "Windows keeps this one running"), 10.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+        devmon.app.popups.item(mut v, "pr-ctx-open", ix0, y + 24.0, iw, devmon.text.t(lang, "Open file location"), false, devmon.app.Msg.ProcReveal)
+    } else {
+        devmon.app.popups.item(mut v, "pr-ctx-kill", ix0, y, iw, devmon.text.t(lang, "End task"), false, devmon.app.Msg.ProcAskKill)
+        devmon.app.popups.item(mut v, "pr-ctx-open", ix0, y + 28.0, iw, devmon.text.t(lang, "Open file location"), false, devmon.app.Msg.ProcReveal)
+    }
+}
+
+priv fn body(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State, mx: f32, my: f32, mw: f32, width: f32, mh: f32) {
+    let lang = s.cfg.language
+    let ix = s.processes_ix.to_u64()
+    let dev = s.devices[ix]
+    let dev_name = devmon.text.device_name(lang, dev.display_name())
+    let snap = dev.snapshot
+    let procs_n: u64 = match snap {
+        .Some(sn) => sn.processes.len()
+        .None => 0u64
+    }
+    let threads: f32 = match snap {
+        .Some(sn) => {
+            if sn.cpu.threads > 0u32 { sn.cpu.threads.to_f32() } else { 1.0 }
+        }
+        .None => 1.0
+    }
+    let rows = table(s)
+    let total = rows.len()
+    let has_gpu_list = false
+    for r in rows {
+        match r.gpu_mem {
+            .Some(g) => { if g > 0u64 { has_gpu_list = true } }
+            .None => ()
+        }
+    }
+    let right: f32 = width
+    let gpu_edge: f32 = -1.0
+    if has_gpu_list && width >= 460.0 {
+        gpu_edge = right
+        right -= 58.0
+    }
+    let mem_peak_edge: f32 = -1.0
+    if width >= 380.0 {
+        mem_peak_edge = right
+        right -= 80.0
+    }
+    let mem_edge = right
+    right -= 80.0
+    let cpu_peak_edge = right
+    right -= 54.0
+    let cpu_edge = right
+    right -= 54.0
+    let name_w = if right - 8.0 > 60.0 { right - 8.0 } else { 60.0 }
+    let pending_h: f32 = if s.proc_pending { 42.0 } else { 0.0 }
+    let scroll_hv = scroll_h(s.win_h)
+    let plain = v.style(ui.Style.plain())
+    let right_x = mw - 21.0
+
+    // title row
+    let title = devmon.text.t(lang, "Processes")
+    let tw = v.measure_text(title, ui.Font.sized(16.0, ui.FACE_SEMIBOLD))
+    devmon.app.uix.text_left_center(mut v, "pr-title", 21.0, 33.5, tw + 4.0, title, 16.0, ui.FACE_SEMIBOLD, devmon.app.theme.text())
+    let slot_x = 21.0 + tw + 8.0
+    let slot_w = right_x - 24.0 - 8.0 - slot_x
+    let dw = v.measure_text(dev_name, ui.Font.sized(11.5, ui.FACE_REGULAR)) + 4.0
+    let capped = if dw > slot_w { slot_w } else { dw }
+    let dn = devmon.app.uix.fit(mut v, dev_name, 11.5, ui.FACE_REGULAR, capped - 2.0)
+    devmon.app.uix.text_left_center(mut v, "pr-dev", slot_x + (slot_w - capped) * 0.5, 33.5, capped, dn, 11.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+    devmon.app.widgets.close_button(mut v, "pr-close", right_x - 24.0, 21.0, 24.0, devmon.app.Msg.ProcClose)
+
+    // row 2: subtitle + sort controls
+    if width >= 420.0 {
+        devmon.app.uix.text_left_center(mut v, "pr-sub", 21.0, 74.8, 320.0, devmon.text.t(lang, "Live usage on this device"), 11.0, ui.FACE_REGULAR, devmon.app.theme.muted())
+    }
+    let arrow = if s.proc_asc { "↑" } else { "↓" }
+    let aw = v.measure_text(arrow, ui.Font.sized(12.0, ui.FACE_REGULAR)) + 8.0
+    devmon.app.uix.box_at(mut v, "pr-order", right_x - aw, 60.8, aw, 28.0, plain, |mut _v| ())
+    v.on_click(devmon.app.Msg.ProcAsc)
+    devmon.app.uix.text_center_at(mut v, "pr-order-t", right_x - aw * 0.5, 74.8, aw, arrow, 12.0, ui.FACE_REGULAR, devmon.app.theme.text2())
+    let glabel = if s.proc_grouped { devmon.text.t(lang, "Grouped") } else { devmon.text.t(lang, "Each") }
+    let gw = v.measure_text(glabel, ui.Font.sized(11.0, ui.FACE_REGULAR)) + 8.0
+    let gx = right_x - aw - gw
+    devmon.app.uix.box_at(mut v, "pr-group", gx, 60.8, gw, 28.0, plain, |mut _v| ())
+    v.on_click(devmon.app.Msg.ProcGrouped)
+    let gcol = if s.proc_grouped { devmon.app.theme.accent() } else { devmon.app.theme.muted() }
+    devmon.app.uix.text_center_at(mut v, "pr-group-t", gx + gw * 0.5, 74.8, gw, glabel, 11.0, ui.FACE_REGULAR, gcol)
+    let seg_right = gx - 6.0 - 8.0
+    let sort_sel: u64 = s.proc_sort.to_u64()
+    let mem_lbl = devmon.text.t(lang, "Memory")
+    let name_lbl = devmon.text.t(lang, "Name")
+    devmon.app.widgets.segmented3(mut v, "pr-seg", seg_right, 74.8, "CPU", mem_lbl, name_lbl, sort_sel, 3u8)
+
+    // search row
+    let field_w = if width - 130.0 > 120.0 { width - 130.0 } else { 120.0 }
+    let sfocus = s.focus_id == 900
+    devmon.app.editor.field(mut v, "pr-search", 21.0, 104.8, field_w, 28.0, s.proc_search.clone(), devmon.text.t(lang, "Search by name"), sfocus, 900, 12.0, 8.0)
+    if !std.text.trim(s.proc_search).is_empty() {
+        let cx0 = 21.0 + field_w + 6.0
+        devmon.app.uix.box_at(mut v, "pr-clear", cx0, 104.8, 22.0, 28.0, plain, |mut _v| ())
+        v.on_click(devmon.app.Msg.ProcClearSearch)
+        devmon.app.uix.text_center_at(mut v, "pr-clear-t", cx0 + 11.0, 118.8, 22.0, "×", 14.0, ui.FACE_REGULAR, devmon.app.theme.muted())
+    }
+    let qtrim = std.text.trim(s.proc_search)
+    let count_txt = if qtrim.is_empty() {
+        devmon.text.processes_count(lang, total)
+    } else {
+        devmon.text.processes_matching(lang, total, unfiltered_len(s))
+    }
+    devmon.app.uix.text_right_center(mut v, "pr-count", right_x, 118.8, 160.0, count_txt, 10.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+
+    if procs_n == 0u64 {
+        devmon.app.uix.text_center_at(mut v, "pr-empty", 21.0 + width * 0.5, 219.0, width, devmon.text.t(lang, "The agent has not reported processes yet"), 12.0, ui.FACE_REGULAR, devmon.app.theme.muted())
+    } else {
+        let oy = pending_h
+        if s.proc_pending {
+            let q = devmon.text.end_task_question(lang, s.proc_pending_name, s.proc_pending_pids.len())
+            devmon.app.uix.text_left_center(mut v, "pr-ask", 21.0, 154.8, width - 180.0, q, 11.5, ui.FACE_REGULAR, devmon.app.theme.text())
+            let el = devmon.text.t(lang, "End task")
+            let ew = devmon.app.widgets.btn_w(mut v, el)
+            devmon.app.widgets.button(mut v, "pr-kill", right_x - ew, 140.8, ew, el, 3u8, devmon.app.Msg.ProcConfirmKill)
+            let cl = devmon.text.t(lang, "Cancel")
+            let cw2 = devmon.app.widgets.btn_w(mut v, cl)
+            devmon.app.widgets.button(mut v, "pr-cancel", right_x - ew - 8.0 - cw2, 140.8, cw2, cl, 1u8, devmon.app.Msg.ProcCancelKill)
+        }
+        // table header
+        let hy = 146.0 + oy
+        let hcy = hy + 8.0
+        let muted = devmon.app.theme.muted()
+        devmon.app.uix.text_left_center(mut v, "pr-h-name", 23.0, hcy, name_w, devmon.app.theme.tracked(devmon.text.t(lang, "PROCESS")), 9.0, ui.FACE_REGULAR, muted)
+        devmon.app.uix.text_right_center(mut v, "pr-h-cpu", 21.0 + cpu_edge, hcy, 54.0, devmon.app.theme.tracked("CPU"), 9.0, ui.FACE_REGULAR, muted)
+        devmon.app.uix.text_right_center(mut v, "pr-h-cp", 21.0 + cpu_peak_edge, hcy, 54.0, devmon.app.theme.tracked(devmon.text.t(lang, "PEAK")), 9.0, ui.FACE_REGULAR, muted)
+        devmon.app.uix.text_right_center(mut v, "pr-h-mem", 21.0 + mem_edge, hcy, 80.0, devmon.app.theme.tracked(devmon.text.t(lang, "MEM")), 9.0, ui.FACE_REGULAR, muted)
+        if mem_peak_edge > 0.0 {
+            devmon.app.uix.text_right_center(mut v, "pr-h-mp", 21.0 + mem_peak_edge, hcy, 80.0, devmon.app.theme.tracked(devmon.text.t(lang, "PEAK")), 9.0, ui.FACE_REGULAR, muted)
+        }
+        if gpu_edge > 0.0 {
+            devmon.app.uix.text_right_center(mut v, "pr-h-gpu", 21.0 + gpu_edge, hcy, 58.0, devmon.app.theme.tracked("GPU"), 9.0, ui.FACE_REGULAR, muted)
+        }
+        // rows in a clipped scroller
+        let sctop = 171.0 + oy
+        let sc = s.proc_scroll
+        let clip_st = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
+        let pad = ui.Insets { left: 21.0, top: sctop, right: 0.0, bottom: 0.0 }
+        let rows_abs_y = my + sctop
+        let rows_abs_x = mx + 21.0
+        v.col("pr-list-wrap", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+            v.stack("pr-list", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: scroll_hv }, style: clip_st }, { mut v =>
+                if rows.len() == 0 {
+                    devmon.app.uix.text_center_at(mut v, "pr-nomatch", width * 0.5, 28.0, width, devmon.text.t(lang, "No process matches that name"), 11.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+                }
+                let n = rows.len()
+                let scale = 1.0 / threads
+                for i in 0..n {
+                    let r = dup(rows[i])
+                    let ry = 4.0 + i.to_f32() * 30.4 - sc
+                    // negative offsets would be clamped to 0 by the layout, so rows
+                    // scrolled above the viewport top are skipped until they fit.
+                    if ry < 0.0 { continue }
+                    let ax = rows_abs_x
+                    let ay = rows_abs_y + ry
+                    // The Windows host only forwards the left button, so a plain click
+                    // opens the row menu that the original opens on right click.
+                    devmon.app.uix.input_box(mut v, "pr-row-${i}", 0.0, ry, width, 22.0, plain, |move e| {
+                        match e.kind {
+                            .Down { button: _, clicks: _ } => .Send(devmon.app.Msg.ProcMenu { ix: i, x: ax + e.x, y: ay + e.y }),
+                            .Wheel { dx: _, dy, precise: _ } => .Send(devmon.app.Msg.ProcScroll { dy: dy }),
+                            _ => .Pass
+                        }
+                    })
+                    let hot = v.is_hovered(v.last_id())
+                    if hot {
+                        let hb = v.style(ui.Style.plain().with_bg(devmon.app.theme.surface2()).with_radius(5.0))
+                        devmon.app.uix.rect_at(mut v, "pr-rowbg-${i}", 0.0, ry, width, 22.0, hb)
+                    }
+                    let cy = ry + 11.0
+                    let disp = window_title(r)
+                    let nm = devmon.app.uix.fit(mut v, disp, 11.5, ui.FACE_REGULAR, name_w - 4.0)
+                    devmon.app.uix.text_left_center(mut v, "pr-nm-${i}", 2.0, cy, name_w, nm, 11.5, ui.FACE_REGULAR, devmon.app.theme.text())
+                    let cpu_v = r.cpu * scale
+                    let cpu_s = "${devmon.format.fixed(cpu_v.to_f64(), 1u64)}%"
+                    let cpu_c = if cpu_v >= 25.0 { devmon.app.theme.warning() } else { devmon.app.theme.text() }
+                    devmon.app.uix.text_right_center(mut v, "pr-cpu-${i}", cpu_edge, cy, 54.0, cpu_s, 11.5, ui.FACE_REGULAR, cpu_c)
+                    let cp_s = "${devmon.format.fixed((r.cpu_peak * scale).to_f64(), 1u64)}%"
+                    devmon.app.uix.text_right_center(mut v, "pr-cp-${i}", cpu_peak_edge, cy, 54.0, cp_s, 11.0, ui.FACE_REGULAR, devmon.app.theme.muted())
+                    devmon.app.uix.text_right_center(mut v, "pr-mem-${i}", mem_edge, cy, 80.0, devmon.format.bytes(r.mem), 11.5, ui.FACE_REGULAR, devmon.app.theme.text())
+                    if mem_peak_edge > 0.0 {
+                        devmon.app.uix.text_right_center(mut v, "pr-mp-${i}", mem_peak_edge, cy, 80.0, devmon.format.bytes(r.mem_peak), 11.0, ui.FACE_REGULAR, devmon.app.theme.muted())
+                    }
+                    if gpu_edge > 0.0 {
+                        match r.gpu_mem {
+                            .Some(g) => {
+                                if g > 0u64 {
+                                    devmon.app.uix.text_right_center(mut v, "pr-gpu-${i}", gpu_edge, cy, 58.0, devmon.format.bytes(g), 11.0, ui.FACE_REGULAR, devmon.app.theme.gpu())
+                                }
+                            }
+                            .None => ()
+                        }
+                    }
+                }
+            })
+            // on_input attaches to the node just closed: the stack itself.
+            v.on_input(|move e| {
+                match e.kind {
+                    .Wheel { dx: _, dy, precise: _ } => .Send(devmon.app.Msg.ProcScroll { dy: dy }),
+                    _ => .Pass
+                }
+            })
+        })
+        // footer
+        let fy1 = sctop + scroll_hv + 35.2
+        let fy2 = fy1 + 29.4
+        match s.proc_status.clone() {
+            .Some(st) => devmon.app.uix.text_left_center(mut v, "pr-foot1", 21.0, fy1, width, st, 10.5, ui.FACE_REGULAR, devmon.app.theme.text2())
+            .None => devmon.app.uix.text_left_center(mut v, "pr-foot1", 21.0, fy1, width, devmon.text.t(lang, "Click a process to end it or open its folder"), 10.0, ui.FACE_REGULAR, devmon.app.theme.muted())
+        }
+        devmon.app.uix.text_left_center(mut v, "pr-foot2", 21.0, fy2, width, devmon.text.t(lang, "Peak is the highest value since the agent started"), 10.0, ui.FACE_REGULAR, devmon.app.theme.muted())
+    }
+}

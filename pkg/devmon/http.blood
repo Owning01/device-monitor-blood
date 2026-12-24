@@ -240,3 +240,161 @@ pub fn parse_response(raw: [u8]) -> Response fails { Error } {
     }
     Response { status: status.clone(), body }
 }
+
+/// Version sent in the User-Agent header.
+pub const VERSION: str = "0.1.0"
+
+priv fn dial_from(addrs: Vec<str>, i: u64, port: u16, ts: std.os.Timespec) -> Option<std.os.Fd> needs { std.sys.Net } {
+    if i >= addrs.len() {
+        return .None
+    }
+    let sa: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(addrs[i], port)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match sa {
+        .Some(s) => {
+            let got: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.connect(s, .Some(ts))?)
+            } catch {
+                err => .None
+            }
+            match got {
+                .Some(f) => return .Some(f)
+                .None => return dial_from(addrs, i + 1u64, port, ts)
+            }
+        }
+        .None => dial_from(addrs, i + 1u64, port, ts)
+    }
+}
+
+/// Reads one chunk into `rx`, waiting (without blocking the UI thread) until
+/// data arrives, the peer closes or the deadline passes. Returns 0 on EOF.
+priv fn read_more(fd: std.os.Fd, mut rx: std.bytes.Bytes, deadline: u64) -> u64 needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    loop {
+        let got: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut rx, 8192u64)?)
+        } catch {
+            err => {
+                match err.kind {
+                    .WouldBlock => .None
+                    .Other { code } => {
+                        if code == std.os.EAGAIN {
+                            .None
+                        } else {
+                            fail Error { msg: "read failed: ${std.text.show(err)}" }
+                        }
+                    }
+                    _ => fail Error { msg: "read failed: ${std.text.show(err)}" }
+                }
+            }
+        }
+        match got {
+            .Some(n) => return n
+            .None => {
+                if std.sys.Clock.now() >= deadline {
+                    fail Error { msg: "the device did not answer in time" }
+                }
+                std.sys.Clock.sleep(std.time.nanos(2_000_000u64))
+            }
+        }
+    }
+}
+
+/// GET a JSON document and return the response body. `url` must include the
+/// path (`.../api/metrics`). The read loop sleeps 2 ms per empty poll, so the
+/// caller's UI thread keeps pumping frames while a slow peer answers.
+pub fn get(url: str, token: str, timeout_ms: u64) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+    let parsed = try {
+        parse_url(url)?
+    } catch {
+        UrlError { msg } => fail Error { msg: msg.clone() }
+    }
+    let addrs = try {
+        std.sys.Dns.resolve(parsed.host)?
+    } catch {
+        _ => fail Error { msg: "cannot resolve ${parsed.host}" }
+    }
+    let sec: i64 = (timeout_ms / 1000u64).to_i64()
+    let nsec: i64 = ((timeout_ms % 1000u64) * 1_000_000u64).to_i64()
+    let ts = std.os.Timespec { sec: sec, nsec: nsec }
+    let fd = match dial_from(addrs, 0u64, parsed.port, ts) {
+        .Some(f) => f
+        .None => fail Error { msg: "cannot connect" }
+    }
+    // Write the request while the socket is still blocking (it is tiny).
+    let req = request(parsed, token, VERSION)
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(req)
+    let sent: Option<u64> = try {
+        std.sys.Net.send(fd, tx.view_of())?
+        .Some(0u64)
+    } catch {
+        err => .None
+    }
+    match sent {
+        .None => {
+            std.sys.Net.close_quiet(move fd)
+            fail Error { msg: "cannot send request" }
+        }
+        .Some(_) => ()
+    }
+    let nb: Option<u64> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .Some(0u64)
+    } catch {
+        err => .None
+    }
+    match nb {
+        .None => ()
+        .Some (_) => ()
+    }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let rx = std.bytes.Bytes.new()
+    let done = false
+    let too_big = false
+    while !done {
+        let step: Result<u64, Error> = try {
+            .Ok(read_more(fd, mut rx, deadline)?)
+        } catch {
+            e => .Err(e)
+        }
+        match step {
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                fail e
+            }
+            .Ok(n) => {
+                if n == 0u64 {
+                    done = true
+                } else if rx.len() > 4_194_304u64 {
+                    too_big = true
+                    done = true
+                } else {
+                    let view = rx.view_of()
+                    match header_end(view) {
+                        .Some(end) => {
+                            let head = try { std.bytes.to_str(view[..end])? } catch { std.Malformed { .. } => "" }
+                            match content_length(head) {
+                                .Some(len) => {
+                                    if rx.len() >= end + len {
+                                        done = true
+                                    }
+                                }
+                                .None => ()
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    if too_big {
+        fail Error { msg: "response too large" }
+    }
+    let resp = parse_response(rx.view_of())?
+    resp.body
+}

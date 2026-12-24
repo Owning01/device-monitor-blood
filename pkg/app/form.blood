@@ -1,0 +1,507 @@
+namespace devmon.app.form
+
+// Add / Edit device dialog (app.rs form_modal + DeviceForm): kind selector,
+// name/address/token (or host/port/command for SSH), connection test, the
+// install command block and Save / Cancel.
+
+pub struct FormData {
+    pub editing: bool = false
+    pub editing_id: str = ""
+    pub kind: u8 = 0
+    pub name: str = ""
+    pub url: str = "http://"
+    pub token: str = ""
+    pub target: str = ""
+    pub port: str = ""
+    pub command: str = ""
+    pub error: Option<str> = .None
+    pub test_result: Option<str> = .None
+    pub test_ok: bool = false
+}
+
+pub fn open_add(mut s: devmon.app.State) {
+    s.form = FormData {}
+    s.form_ix = -1
+    s.focus_id = 0
+    s.form_scroll = 0.0
+}
+
+pub fn open_edit(mut s: devmon.app.State, ix: u64) {
+    if ix >= s.cfg.sources.len() {
+        return
+    }
+    let src = s.cfg.sources[ix]
+    let f = FormData {}
+    f.editing = true
+    f.editing_id = src.id.clone()
+    f.kind = if src.kind == .Ssh { 1u8 } else { 0u8 }
+    f.name = src.name.clone()
+    f.url = if src.url.is_empty() { "http://".clone() } else { src.url.clone() }
+    f.token = src.token.clone()
+    f.target = src.target.clone()
+    if src.ssh_port > 0u16 {
+        let p = src.ssh_port
+        f.port = "${p}"
+    }
+    f.command = src.ssh_command.clone()
+    s.form = move f
+    s.form_ix = ix.to_i64()
+    s.focus_id = 0
+    s.form_scroll = 0.0
+}
+
+pub fn install_command(f: FormData) -> str {
+    if f.kind == 0u8 {
+        let t = std.text.trim(f.token)
+        if t.len() == 0 {
+            "devmon-agent --serve --bind 0.0.0.0 --port 7779 --token <token>".clone()
+        } else {
+            "devmon-agent --serve --bind 0.0.0.0 --port 7779 --token ${t}"
+        }
+    } else {
+        "devmon-agent --once".clone()
+    }
+}
+
+priv fn strip_trailing_slash(text: str) -> str {
+    let out = text.clone()
+    while out.len() > 0u64 && out.byte(out.len() - 1u64) == 0x2Fu8 {
+        let cut = out.len() - 1u64
+        let piece = out[0..cut].clone()
+        out = move piece
+    }
+    out
+}
+
+/// Parses "http://host[:port][/path]" into (host, port, path).
+priv fn split_http(u: str) -> (str, u16, str) {
+    let rest = u[7u64..]
+    let n = rest.len()
+    let slash: u64 = n
+    let i: u64 = 0
+    while i < n {
+        if rest.byte(i) == 0x2Fu8 { slash = i }
+        if rest.byte(i) == 0x2Fu8 { i = n } else { i += 1u64 }
+    }
+    let hostport = rest[0..slash]
+    let path = rest[slash..]
+    let colon: i64 = -1
+    let j: u64 = 0
+    while j < hostport.len() {
+        if hostport.byte(j) == 0x3Au8 { colon = j.to_i64() }
+        j += 1u64
+    }
+    if colon >= 0 {
+        let c = colon.to_u64()
+        let host = hostport[0..c].clone()
+        let ps = hostport[c + 1u64..]
+        let port: u16 = 0u16
+        let digits = ps.len() > 0u64
+        for k in 0..ps.len() {
+            let b = ps.byte(k)
+            if b < 0x30u8 || b > 0x39u8 { digits = false }
+        }
+        if digits {
+            let pv = try { std.num.parse_u64(ps)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+            if pv > 0u64 && pv <= 65535u64 { port = pv.to_u16() }
+        }
+        let path2 = if path.len() == 0 { "/".clone() } else { path.clone() }
+        (host, port, path2)
+    } else {
+        let host = hostport.clone()
+        let path2 = if path.len() == 0 { "/".clone() } else { path.clone() }
+        (host, 80u16, path2)
+    }
+}
+
+priv fn alnum(c: u8) -> bool {
+    (c >= 0x30u8 && c <= 0x39u8) || (c >= 0x61u8 && c <= 0x7Au8) || (c >= 0x41u8 && c <= 0x5Au8)
+}
+
+pub fn unique_id(s: devmon.app.State, name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    let raw = ""
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        raw.push(if alnum(b) { lower[i..i + 1u64] } else { "-" })
+    }
+    let st = std.text.trim(raw)
+    let tr = ""
+    let st_n = st.len()
+    let a: u64 = 0
+    while a < st_n && st.byte(a) == 0x2Du8 { a += 1u64 }
+    let b2: u64 = st_n
+    while b2 > a && st.byte(b2 - 1u64) == 0x2Du8 { b2 -= 1u64 }
+    tr = st[a..b2].clone()
+    let base = if tr.len() == 0u64 { "device".clone() } else if tr.len() > 24u64 { tr[0..24u64].clone() } else { tr.clone() }
+    let cand = base.clone()
+    let n: u64 = 2
+    while true {
+        let taken = false
+        for src in s.cfg.sources {
+            if src.id == cand { taken = true }
+        }
+        if !taken {
+            return cand
+        }
+        cand = "${base}-${n}"
+        n += 1u64
+    }
+    cand
+}
+
+pub fn field_value(s: devmon.app.State, id: i64) -> str {
+    let f = s.form
+    if id == 100 { return f.name.clone() }
+    if id == 101 { return f.url.clone() }
+    if id == 102 { return f.token.clone() }
+    if id == 103 { return f.target.clone() }
+    if id == 104 { return f.port.clone() }
+    if id == 105 { return f.command.clone() }
+    ""
+}
+
+pub fn set_field(mut s: devmon.app.State, id: i64, value: str) {
+    if id == 100 { s.form.name = value.clone() }
+    else if id == 101 { s.form.url = value.clone() }
+    else if id == 102 { s.form.token = value.clone() }
+    else if id == 103 { s.form.target = value.clone() }
+    else if id == 104 { s.form.port = value.clone() }
+    else if id == 105 { s.form.command = value.clone() }
+}
+
+pub fn has_error(s: devmon.app.State) -> bool {
+    match s.form.error {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+/// Builds a Source from the form values; the second item is the error text
+/// (empty when valid). Assigns an id for new devices.
+pub fn build(s: devmon.app.State) -> (devmon.config.Source, str) {
+    let lang = s.cfg.language
+    let f = s.form
+    let src = devmon.config.Source {}
+    src.id = f.editing_id.clone()
+    src.enabled = true
+    if f.kind == 0u8 {
+        let u = strip_trailing_slash(std.text.trim(f.url))
+        if !std.text.starts_with(u, "http://") {
+            return (src, devmon.text.t(lang, "The address must start with http://").clone())
+        }
+        let (host, port, _path) = split_http(u)
+        if host.len() == 0u64 {
+            return (src, "missing host".clone())
+        }
+        src.kind = .Http
+        src.url = u.clone()
+        src.token = std.text.trim(f.token).clone()
+        let nm = std.text.trim(f.name)
+        if nm.len() > 0u64 {
+            src.name = nm.clone()
+        } else if port == 80u16 {
+            src.name = host.clone()
+        } else {
+            src.name = "${host}:${port}"
+        }
+        if src.id.len() == 0u64 {
+            src.id = unique_id(s, src.name)
+        }
+    } else {
+        let tg = std.text.trim(f.target)
+        if tg.len() == 0u64 {
+            return (src, devmon.text.t(lang, "Enter the host as user@server").clone())
+        }
+        src.kind = .Ssh
+        src.target = tg.clone()
+        let pt = std.text.trim(f.port)
+        if pt.len() > 0u64 {
+            let okd = true
+            for k in 0..pt.len() {
+                let b = pt.byte(k)
+                if b < 0x30u8 || b > 0x39u8 { okd = false }
+            }
+            if !okd {
+                return (src, devmon.text.t(lang, "The SSH port must be a number").clone())
+            }
+            let pv = try { std.num.parse_u64(pt)? } catch { std.Malformed { .. } => 100000u64, std.Overflow { .. } => 100000u64 }
+            if pv > 65535u64 {
+                return (src, devmon.text.t(lang, "The SSH port must be a number").clone())
+            }
+            src.ssh_port = pv.to_u16()
+        }
+        src.ssh_command = std.text.trim(f.command).clone()
+        let nm = std.text.trim(f.name)
+        if nm.len() > 0u64 {
+            src.name = nm.clone()
+        } else {
+            src.name = tg.clone()
+        }
+        if src.id.len() == 0u64 {
+            src.id = unique_id(s, src.name)
+        }
+    }
+    (src, "")
+}
+
+priv fn json_field(body: str, key: str) -> str {
+    let pat = "\"${key}\""
+    let at = try { std.text.find(body, pat)? } catch { std.NotFound { .. } => return "" }
+    let n = body.len()
+    let i = at + pat.len()
+    while i < n && body.byte(i) != 0x3Au8 { i += 1u64 }
+    i += 1u64
+    while i < n && (body.byte(i) == 0x20u8 || body.byte(i) == 0x09u8) { i += 1u64 }
+    if i >= n || body.byte(i) != 0x22u8 { return "" }
+    i += 1u64
+    let out = ""
+    let done = false
+    while i < n && !done {
+        let b = body.byte(i)
+        if b == 0x22u8 {
+            done = true
+        } else if b == 0x5Cu8 && i + 1u64 < n {
+            out.push(body[i + 1u64..i + 2u64])
+            i += 2u64
+        } else {
+            out.push(body[i..i + 1u64])
+            i += 1u64
+        }
+    }
+    out
+}
+
+pub fn scroll_h(win_h: f32) -> f32 {
+    std.num.clamp(win_h - 204.0, 200.0, 560.0)
+}
+
+pub fn panel_w(win_w: f32) -> f32 {
+    std.num.clamp(win_w - 48.0, 300.0, 480.0) + 42.0
+}
+
+pub fn draw(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State) {
+    let lang = s.cfg.language
+    let f = s.form
+    let win_w = s.win_w
+    let win_h = s.win_h
+    let width = std.num.clamp(win_w - 48.0, 300.0, 480.0)
+    let mw = width + 42.0
+    let sh = scroll_h(win_h)
+    let mh = 95.2 + sh + 22.0 + 64.8
+    let mx = (win_w - mw) * 0.5
+    let my = (win_h - mh) * 0.5
+    devmon.app.widgets.modal_backdrop(mut v, win_w, win_h)
+    devmon.app.widgets.modal_panel(mut v, "form-modal", mx, my, mw, mh, { mut v =>
+        body(mut v, s, mw, width, sh)
+    })
+}
+
+priv fn body(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State, mw: f32, width: f32, sh: f32) {
+    let lang = s.cfg.language
+    let f = s.form
+    let right_x = mw - 21.0
+    let editing = f.editing
+    let title = if editing { devmon.text.t(lang, "Edit device") } else { devmon.text.t(lang, "Add device") }
+    let tw = v.measure_text(title, ui.Font.sized(16.0, ui.FACE_SEMIBOLD))
+    devmon.app.uix.text_left_center(mut v, "fm-title", 21.0, 34.2, tw + 4.0, title, 16.0, ui.FACE_SEMIBOLD, devmon.app.theme.text())
+    devmon.app.widgets.close_button(mut v, "fm-close", right_x - 24.0, 21.0, 24.0, devmon.app.Msg.FormCancel)
+    devmon.app.uix.text_left_center(mut v, "fm-sub", 21.0, 70.3, width, devmon.text.t(lang, "Watch a machine over your LAN, Tailscale or SSH."), 11.0, ui.FACE_REGULAR, devmon.app.theme.muted())
+
+    // scrollable body: a native scroll column (wheel, clipping and offset live in the engine)
+    let pad = ui.Insets { left: 21.0, top: 95.2, right: 0.0, bottom: 0.0 }
+    v.col("fm-scroll-wrap", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad }, { mut v =>
+        v.scroll("fm-scroll", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: sh } }, { mut v =>
+            v.stack("fm-inner", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: content_h(s) } }, { mut v =>
+                fields(mut v, s, width)
+            })
+        })
+    })
+
+    // footer
+    let sep2 = 95.2 + sh + 22.0
+    devmon.app.widgets.hairline(mut v, "fm-sep2", 21.0, sep2, width)
+    let sl = if editing { devmon.text.t(lang, "Save") } else { devmon.text.t(lang, "Add") }
+    let sw = devmon.app.widgets.btn_w(mut v, sl)
+    devmon.app.widgets.button(mut v, "fm-save", right_x - sw, sep2 + 18.4, sw, sl, 2u8, devmon.app.Msg.FormSave)
+    let cl = devmon.text.t(lang, "Cancel")
+    let cw = devmon.app.widgets.btn_w(mut v, cl)
+    devmon.app.widgets.button(mut v, "fm-cancel", right_x - sw - 14.0 - cw, sep2 + 18.4, cw, cl, 0u8, devmon.app.Msg.FormCancel)
+}
+
+priv fn label_above(mut v: ui.View<devmon.app.Msg>, key: str, x: f32, line_cy: f32, w: f32, text: str) {
+    devmon.app.uix.text_left_center(mut v, key, x, line_cy, w, devmon.app.theme.tracked(text), 9.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+}
+
+priv fn fields(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State, width: f32) {
+    let lang = s.cfg.language
+    let f = s.form
+    let off = 0.0
+    // kind selector
+    let ksel = f.kind.to_u64()
+    devmon.app.widgets.segmented2(mut v, "fm-kind", devmon.app.widgets.seg_w2(mut v, devmon.text.t(lang, "Agent (HTTP)"), "SSH"), 14.0 + off, devmon.text.t(lang, "Agent (HTTP)"), "SSH", ksel, 4u8)
+
+    let extra: f32 = if has_error(s) { 18.6 } else { 0.0 }
+
+    // Name
+    label_above(mut v, "fm-l-name", 0.0, 50.6 + off, width, devmon.text.t(lang, "Name"))
+    devmon.app.editor.field(mut v, "fm-f-name", 0.0, 68.0 + off, width, 30.4, f.name.clone(), devmon.text.t(lang, "Gaming PC (optional)"), s.focus_id == 100, 100, 12.5, 10.0)
+
+    if f.kind == 0u8 {
+        label_above(mut v, "fm-l-url", 0.0, 122.3 + off, width, devmon.text.t(lang, "Address"))
+        devmon.app.editor.field(mut v, "fm-f-url", 0.0, 139.2 + off, width, 30.4, f.url.clone(), "http://100.64.0.5:7779", s.focus_id == 101, 101, 12.5, 10.0)
+        label_above(mut v, "fm-l-tok", 0.0, 191.9 + off, width, devmon.text.t(lang, "Token"))
+        devmon.app.editor.field(mut v, "fm-f-tok", 0.0, 208.8 + off, width, 30.4, f.token.clone(), devmon.text.t(lang, "the same token the agent uses"), s.focus_id == 102, 102, 12.5, 10.0)
+    } else {
+        label_above(mut v, "fm-l-host", 0.0, 122.3 + off, width, devmon.text.t(lang, "Host"))
+        devmon.app.editor.field(mut v, "fm-f-host", 0.0, 139.2 + off, width, 30.4, f.target.clone(), "user@vps", s.focus_id == 103, 103, 12.5, 10.0)
+        label_above(mut v, "fm-l-port", 0.0, 191.9 + off, 110.0, devmon.text.t(lang, "Port"))
+        devmon.app.editor.field(mut v, "fm-f-port", 0.0, 208.8 + off, 110.0, 30.4, f.port.clone(), "22", s.focus_id == 104, 104, 12.5, 10.0)
+        label_above(mut v, "fm-l-cmd", 118.0, 191.9 + off, width - 118.0, devmon.text.t(lang, "Command"))
+        devmon.app.editor.field(mut v, "fm-f-cmd", 118.0, 208.8 + off, width - 118.0, 30.4, f.command.clone(), "devmon-agent --once", s.focus_id == 105, 105, 12.5, 10.0)
+    }
+
+    // Test connection + result
+    let tl = devmon.text.t(lang, "Test connection")
+    let tw2 = devmon.app.widgets.btn_w(mut v, tl)
+    devmon.app.widgets.button(mut v, "fm-test", 0.0, 259.2 + off, tw2, tl, 0u8, devmon.app.Msg.FormTest)
+    match s.form.test_result.clone() {
+        .Some(res) => {
+            let col = if s.form.test_ok { devmon.app.theme.good() } else { devmon.app.theme.critical() }
+            let maxw = (width - tw2 - 18.0).max(60.0)
+            let trimmed = devmon.app.uix.fit(mut v, res, 11.0, ui.FACE_REGULAR, maxw)
+            devmon.app.uix.text_left_center(mut v, "fm-result", tw2 + 8.0, 273.2 + off, maxw + 2.0, trimmed, 11.0, ui.FACE_REGULAR, col)
+        }
+        .None => ()
+    }
+    match s.form.error.clone() {
+        .Some(err) => {
+            devmon.app.uix.text_left_center(mut v, "fm-error", 0.0, 306.5 + off, width, err, 11.0, ui.FACE_REGULAR, devmon.app.theme.critical())
+        }
+        .None => ()
+    }
+
+    // remote machine section
+    let eo = off + extra
+    devmon.app.widgets.hairline(mut v, "fm-sep1", 0.0, 307.2 + eo, width)
+    devmon.app.uix.text_left_center(mut v, "fm-remote", 0.0, 332.8 + eo, width, devmon.app.theme.tracked(devmon.text.t(lang, "ON THE REMOTE MACHINE")), 9.5, ui.FACE_REGULAR, devmon.app.theme.muted())
+    let frame_st = v.style(ui.Style.plain().with_bg(ui.Color.srgb(0x0b, 0x0b, 0x0b, 1.0)).with_radius(8.0).with_border(1.0, devmon.app.theme.border()))
+    devmon.app.uix.rect_at(mut v, "fm-code-bg", 0.0, 352.8 + eo, width, 44.8, frame_st)
+    let cmd_txt = install_command(f)
+    let cmdf = devmon.app.uix.fit(mut v, cmd_txt, 10.5, ui.FACE_MONO, width - 24.0)
+    devmon.app.uix.text_left_center(mut v, "fm-code", 10.0, 375.2 + eo, width - 20.0, cmdf, 10.5, ui.FACE_MONO, devmon.app.theme.text2())
+    let cpl = devmon.text.t(lang, "Copy command")
+    let cpw = devmon.app.widgets.btn_w(mut v, cpl)
+    devmon.app.widgets.button(mut v, "fm-copy", 0.0, 421.6 + eo, cpw, cpl, 1u8, devmon.app.Msg.FormCopy)
+    let hint = if f.kind == 0u8 {
+        devmon.text.t(lang, "Run it on the VPS, then keep port 7779 private.")
+    } else {
+        devmon.text.t(lang, "The binary must be in PATH (or use an absolute path).")
+    }
+    let hx = cpw + 8.0
+    let hintf = devmon.app.uix.fit(mut v, hint, 10.0, ui.FACE_REGULAR, width - hx - 2.0)
+    devmon.app.uix.text_left_center(mut v, "fm-hint", hx, 435.6 + eo, width - hx, hintf, 10.0, ui.FACE_REGULAR, devmon.app.theme.muted())
+    let note = devmon.text.t(lang, "Plain HTTP only: put it behind Tailscale or an SSH tunnel. The token is stored in config.json on this PC.")
+    let lines = devmon.app.uix.wrap_lines(mut v, note, 10.0, ui.FACE_REGULAR, width)
+    let k: u64 = 0
+    for ln in lines {
+        devmon.app.uix.text_left_center(mut v, "fm-note-${k}", 0.0, 456.8 + eo + k.to_f32() * 13.3, width, ln, 10.0, ui.FACE_REGULAR, devmon.app.theme.muted())
+        k += 1u64
+    }
+}
+
+pub fn content_h(s: devmon.app.State) -> f32 {
+    let extra: f32 = if s.form.error is .Some(_) { 18.6 } else { 0.0 }
+    474.0 + extra
+}
+
+pub fn max_scroll(s: devmon.app.State) -> f32 {
+    let ch = content_h(s)
+    let vh = scroll_h(s.win_h)
+    if ch > vh { ch - vh } else { 0.0 }
+}
+
+/// "Test connection": fetches one snapshot from the source (HTTP or SSH) and
+/// reports what answered. Runs synchronously with short timeouts.
+pub fn test_source(src: devmon.config.Source, lang: devmon.text.Language) -> (bool, str) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process } {
+    match src.kind {
+        .Local => (true, devmon.text.t(lang, "This PC is always available").clone())
+        .Http => {
+            let url = src.metrics_url()
+            let body = try {
+                devmon.http.get(url, src.token, 6000u64)?
+            } catch {
+                devmon.http.Error { msg } => return (false, msg.clone())
+            }
+            let snap: Option<devmon.model.Snapshot> = try {
+                .Some(std.json.decode<devmon.model.Snapshot>(body)?)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            match snap {
+                .Some(sn) => (true, devmon.text.connected(lang, sn.hostname, sn.os_line()))
+                .None => (false, devmon.text.t(lang, "bad response").clone())
+            }
+        }
+        .Ssh => {
+            let cmd = std.sys.command("ssh")
+            std.sys.arg(mut cmd, "-o")
+            std.sys.arg(mut cmd, "BatchMode=yes")
+            std.sys.arg(mut cmd, "-o")
+            std.sys.arg(mut cmd, "StrictHostKeyChecking=accept-new")
+            std.sys.arg(mut cmd, "-o")
+            std.sys.arg(mut cmd, "ConnectTimeout=6")
+            if src.ssh_port > 0u16 {
+                std.sys.arg(mut cmd, "-p")
+                let pt = src.ssh_port
+                std.sys.arg(mut cmd, "${pt}")
+            }
+            std.sys.arg(mut cmd, src.target.trim())
+            let prog = if src.ssh_command.trim().is_empty() { "devmon-agent --once" } else { src.ssh_command.trim() }
+            std.sys.arg(mut cmd, prog)
+            cmd.timeout_ns = 12_000_000_000u64
+            let out: Option<std.sys.Output> = try {
+                .Some(std.sys.Process.run_status(cmd)?)
+            } catch {
+                err => {
+                    return (false, "${devmon.text.t(lang, "cannot run ssh")}: ${std.text.show(err)}")
+                }
+            }
+            match out {
+                .None => (false, devmon.text.t(lang, "cannot run ssh").clone())
+                .Some(o) => {
+                    if o.timed_out {
+                        return (false, devmon.text.t(lang, "ssh did not answer in time").clone())
+                    }
+                    let stdout = o.stdout.clone()
+                    let at = try { stdout.find("{")? } catch { std.NotFound { .. } => return ssh_failure(lang, stdout, o.stderr.clone()) }
+                    let json = stdout[at..].clone()
+                    let snap: Option<devmon.model.Snapshot> = try {
+                        .Some(std.json.decode<devmon.model.Snapshot>(json)?)
+                    } catch {
+                        std.json.Bad { .. } => .None
+                    }
+                    match snap {
+                        .Some(sn) => (true, devmon.text.connected(lang, sn.hostname, sn.os_line()))
+                        .None => ssh_failure(lang, stdout, o.stderr.clone())
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ssh_failure(lang: devmon.text.Language, stdout: str, stderr: str) -> (bool, str) {
+    let tail = ""
+    for line in stderr.lines() {
+        let tr = std.text.trim(line)
+        if tr.len() > 0u64 {
+            tail = tr.clone()
+        }
+    }
+    if tail.len() == 0u64 {
+        (false, devmon.text.t(lang, "the agent did not return JSON").clone())
+    } else {
+        (false, tail)
+    }
+}

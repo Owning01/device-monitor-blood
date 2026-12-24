@@ -1,0 +1,249 @@
+namespace devmon.app.paint
+
+// Custom-painted controls that follow the original dashboard tokens: 270° ring
+// gauges, filled dots, the sparkline and thin bars, drawn on canvas boxes.
+
+pub const GAUGE_START_RAD: f32 = 2.3561945
+pub const GAUGE_SWEEP_RAD: f32 = 4.712389
+pub const TAU: f32 = 6.2831855
+
+pub fn stroke(ink: ui.Color, width: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND, ..ui.canvas.StrokeStyle.plain(ink) }
+}
+
+/// Filled disc centered at (x, y) with radius r.
+pub fn disc(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, ink: ui.Color) {
+    if r <= 0.0 {
+        return
+    }
+    c.arc(ui.canvas.Pt.new(x, y), r * 0.5, 0.0, TAU, stroke(ink, r))
+}
+
+/// One 270° ring gauge. The box is `box_w` x `box_h` (96 x 94.08 in the card);
+/// the value label and the caption are text nodes placed on top.
+pub fn ring(mut c: ui.canvas.Ctx, box_w: f32, box_h: f32, value: Option<f32>, color: ui.Color, track: ui.Color) {
+    let size = if box_w < box_h { box_w } else { box_h }
+    let cx = box_w * 0.5
+    let cy = size * 0.5
+    let radius = size * 0.40
+    let w7 = size * 0.07
+    let width = if w7 > 5.0 { w7 } else { 5.0 }
+    let center = ui.canvas.Pt.new(cx, cy)
+    c.arc(center, radius, GAUGE_START_RAD, GAUGE_START_RAD + GAUGE_SWEEP_RAD, stroke(track, width))
+    match value {
+        .Some(v) => {
+            let pct = std.num.clamp(v, 0.0, 100.0)
+            let sweep_deg = 270.0 * pct / 100.0
+            if sweep_deg > 0.4 {
+                let sweep = GAUGE_SWEEP_RAD * pct / 100.0
+                c.arc(center, radius, GAUGE_START_RAD, GAUGE_START_RAD + sweep, stroke(color, width))
+            }
+        }
+        .None => ()
+    }
+}
+
+/// Radius a ring gauge draws at, so callers can place the caps like Rust.
+pub fn ring_radius(size: f32) -> f32 { size * 0.40 }
+
+/// Filled triangle used by the details disclosure arrow.
+pub fn tri(mut c: ui.canvas.Ctx, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, ink: ui.Color) {
+    c.tri_solid(ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(bx, by), ui.canvas.Pt.new(cx, cy), ink, 0u32)
+}
+
+pub fn chart_pad_l() -> f32 { 30.0 }
+pub fn chart_pad_r() -> f32 { 4.0 }
+pub fn chart_pad_t() -> f32 { 6.0 }
+pub fn chart_pad_b() -> f32 { 6.0 }
+
+/// Hover state of the sparkline: crosshair x and the picked sample.
+@derive(Copy)
+pub struct ChartHover {
+    pub valid: bool = false
+    pub px: f32 = 0.0
+    pub cpu: Option<f32> = .None
+    pub gpu: Option<f32> = .None
+    pub mem: Option<f32> = .None
+    pub at: u64 = 0
+}
+
+/// Picks the sample the tooltip shows, with the same rule as the original
+/// widget (the first visible sample at or before the hover time).
+pub fn chart_pick(w: f32, h: f32, history: Vec<devmon.state.Sample>, span_secs: f64, now_ms: u64, hx: f32, hy: f32) -> Option<ChartHover> {
+    let pad_l: f32 = 30.0
+    let pad_r: f32 = 4.0
+    let cw = if w - pad_l - pad_r > 10.0 { w - pad_l - pad_r } else { 10.0 }
+    if hx < 0.0 || hy < 0.0 || hx > w || hy > h {
+        return .None
+    }
+    let span_ms = (span_secs * 1000.0).to_u64()
+    let t0 = if now_ms > span_ms { now_ms - span_ms } else { 0 }
+    let vis: Vec<devmon.state.Sample> = []
+    for smp in history {
+        if smp.at >= t0 && smp.at <= now_ms {
+            vis.push(smp)
+        }
+    }
+    if vis.len() == 0 {
+        return .None
+    }
+    let frac = std.num.clamp((hx - pad_l) / cw, 0.0, 1.0)
+    let target = t0.to_f64() + span_secs * 1000.0 * frac.to_f64()
+    let best_i: u64 = 0
+    let best_key: f64 = 0.0
+    let first = true
+    for i in 0..vis.len() {
+        let at = vis[i].at.to_f64()
+        let key = if at > target { at - target } else { 0.0 }
+        if first || key < best_key {
+            best_key = key
+            best_i = i
+            first = false
+        }
+    }
+    let b = vis[best_i]
+    let px = pad_l + ((b.at - t0).to_f64() / (span_secs * 1000.0) * cw.to_f64()).to_f32()
+    .Some(ChartHover { valid: true, px, cpu: b.cpu, gpu: b.gpu, mem: b.mem, at: b.at })
+}
+
+/// Sparkline with 0/50/100% grid and gap-aware CPU/GPU/MEM lines.
+pub fn chart(
+    mut c: ui.canvas.Ctx,
+    w: f32,
+    h: f32,
+    history: Vec<devmon.state.Sample>,
+    span_secs: f64,
+    now_ms: u64,
+    poll_secs: u64,
+    cpu_color: ui.Color,
+    gpu_color: ui.Color,
+    mem_color: ui.Color,
+    grid_color: ui.Color,
+    axis_color: ui.Color,
+    hover: Option<ChartHover>,
+    hover_ink: ui.Color,
+) {
+    let pad_l = 30.0
+    let pad_r = 4.0
+    let pad_t = 6.0
+    let pad_b = 6.0
+    let cw = if w - pad_l - pad_r > 10.0 { w - pad_l - pad_r } else { 10.0 }
+    let ch = if h - pad_t - pad_b > 10.0 { h - pad_t - pad_b } else { 10.0 }
+    let span_ms = (span_secs * 1000.0).to_u64()
+    let t0 = if now_ms > span_ms { now_ms - span_ms } else { 0 }
+    let x_right = pad_l + cw
+    let g0 = stroke(grid_color, 1.0)
+    let g1 = stroke(axis_color, 1.0)
+    c.line(ui.canvas.Pt.new(pad_l, pad_t + ch), ui.canvas.Pt.new(x_right, pad_t + ch), g1)
+    c.line(ui.canvas.Pt.new(pad_l, pad_t + ch * 0.5), ui.canvas.Pt.new(x_right, pad_t + ch * 0.5), g0)
+    c.line(ui.canvas.Pt.new(pad_l, pad_t), ui.canvas.Pt.new(x_right, pad_t), g0)
+
+    let vis: Vec<devmon.state.Sample> = []
+    let has_gpu = false
+    for smp in history {
+        if smp.at >= t0 && smp.at <= now_ms {
+            vis.push(smp)
+            if smp.gpu is .Some(_) {
+                has_gpu = true
+            }
+        }
+    }
+    if vis.len() == 0 {
+        return
+    }
+    let gap_s = poll_secs * 3
+    let gap_ms = (if gap_s > 10 { gap_s } else { 10 }) * 1000
+    // Aim for <= 72 points per series: one Ctx holds 256 strokes and the grid
+    // already uses three of them.
+    let step_ms = span_ms / 72
+    let last_index = vis.len() - 1
+    let last_at = vis[last_index].at
+    let series: u64 = 0
+    while series < 3 {
+        let enabled = if series == 1 { has_gpu } else { true }
+        if enabled {
+            let line_ink = if series == 0 { cpu_color } else if series == 1 { gpu_color } else { mem_color }
+            let seg_st = stroke(line_ink, 2.0)
+            let has_cur = false
+            let cur_x = 0.0
+            let cur_y = 0.0
+            let have_last = false
+            let last_drawn = 0u64
+            let prev_at = 0u64
+            let have_prev = false
+            for i in 0..vis.len() {
+                let smp = vis[i]
+                let val: Option<f32> = if series == 0 { smp.cpu } else if series == 1 { smp.gpu } else { smp.mem }
+                match val {
+                    .Some(v) => {
+                        if have_prev && smp.at > prev_at + gap_ms {
+                            has_cur = false
+                            have_last = false
+                        }
+                        let due = !have_last || smp.at >= last_drawn + step_ms || smp.at == last_at
+                        if due {
+                            let frac = (smp.at - t0).to_f64() / (span_secs * 1000.0)
+                            let x = pad_l + (frac * cw.to_f64()).to_f32()
+                            let clamped = std.num.clamp(v, 0.0, 100.0)
+                            let y = pad_t + (ch - (clamped / 100.0) * ch)
+                            if has_cur {
+                                c.line(ui.canvas.Pt.new(cur_x, cur_y), ui.canvas.Pt.new(x, y), seg_st)
+                            }
+                            cur_x = x
+                            cur_y = y
+                            has_cur = true
+                            last_drawn = smp.at
+                            have_last = true
+                        }
+                        prev_at = smp.at
+                        have_prev = true
+                    }
+                    .None => {
+                        has_cur = false
+                        have_last = false
+                        have_prev = false
+                    }
+                }
+            }
+        }
+        series += 1
+    }
+    // Hover crosshair and dots, drawn over the series.
+    match hover {
+        .Some(hv) => {
+            if hv.valid {
+                let px = hv.px
+                if px >= pad_l && px <= pad_l + cw {
+                    c.line(ui.canvas.Pt.new(px, pad_t), ui.canvas.Pt.new(px, pad_t + ch), stroke(hover_ink, 1.0))
+                    match hv.cpu {
+                        .Some(v) => {
+                            let clamped = std.num.clamp(v, 0.0, 100.0)
+                            let y = pad_t + (ch - (clamped / 100.0) * ch)
+                            disc(mut c, px, y, 2.6, cpu_color)
+                        }
+                        .None => ()
+                    }
+                    if has_gpu {
+                        match hv.gpu {
+                            .Some(v) => {
+                                let clamped = std.num.clamp(v, 0.0, 100.0)
+                                let y = pad_t + (ch - (clamped / 100.0) * ch)
+                                disc(mut c, px, y, 2.6, gpu_color)
+                            }
+                            .None => ()
+                        }
+                    }
+                    match hv.mem {
+                        .Some(v) => {
+                            let clamped = std.num.clamp(v, 0.0, 100.0)
+                            let y = pad_t + (ch - (clamped / 100.0) * ch)
+                            disc(mut c, px, y, 2.6, mem_color)
+                        }
+                        .None => ()
+                    }
+                }
+            }
+        }
+        .None => ()
+    }
+}
