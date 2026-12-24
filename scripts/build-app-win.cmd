@@ -15,6 +15,7 @@ if errorlevel 1 exit /b 1
 if not exist build mkdir build
 call blood build devmon.app.main -o build\devmon-app.exe
 set "RC=%ERRORLEVEL%"
+if "%RC%"=="0" powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\gui-subsystem.ps1" -Exe "build\devmon-app.exe"
 rem The WSL tool wrote package.lock; keep the locked hashes from git.
 git checkout -- package.lock >nul 2>&1
 exit /b %RC%

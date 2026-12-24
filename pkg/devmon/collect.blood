@@ -563,6 +563,10 @@ priv fn Collector.sample_windows(mut c: Collector, now_ms: u64) -> devmon.model.
         }
         .None => devmon.model.DiskIo {}
     }
+    let hw_sens = devmon.win.hw_sensors()
+    let cpu_temp_now: Option<f32> = hw_sens.cpu_temp
+    let cpu_power_now: Option<f32> = hw_sens.cpu_power
+    let fans_now: Vec<f32> = hw_sens.fans
     let gpus = devmon.win.gpus()
     let gpu_power: Option<f32> = .None
     for g in gpus {
@@ -576,7 +580,7 @@ priv fn Collector.sample_windows(mut c: Collector, now_ms: u64) -> devmon.model.
     }
     let processes = c.scan_win_processes(dt_ms)
     let disks = devmon.win.disks()
-    let power = devmon.power.estimate(usage, .None, c.threads, c.form, gpu_power, disks.len())
+    let power = devmon.power.estimate(usage, cpu_power_now, c.threads, c.form, gpu_power, disks.len())
 
     let snapshot = devmon.model.Snapshot {
         id: "local"
@@ -592,13 +596,13 @@ priv fn Collector.sample_windows(mut c: Collector, now_ms: u64) -> devmon.model.
             cores
             threads: c.threads
             clock_mhz: devmon.win.clock_mhz()
-            temp: .None
-            power: power.cpu
+            temp: cpu_temp_now
+            power: cpu_power_now
         }
         memory: mem
         gpus
         disks
-        fans: []
+        fans: fans_now
         net
         disk_io
         power

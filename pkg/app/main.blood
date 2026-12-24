@@ -24,7 +24,7 @@ pub enum Msg {
     RemoveDevice { ix: u64 }
     CardRefresh { ix: u64 }
     ToggleCompact
-    Drag { kind: u8, dx: f32, dy: f32 }
+    Drag { kind: u8, x: f32, y: f32, sx: f32, sy: f32 }
     DoubleClick
     WinClose
     WinMinimize
@@ -415,7 +415,7 @@ priv fn draw_titlebar(mut v: ui.View<Msg>, s: State) {
             .End => 2u8
             .Cancel => 3u8
         }
-        .Some(Msg.Drag { kind, dx: ev.dx, dy: ev.dy })
+        .Some(Msg.Drag { kind, x: ev.x, y: ev.y, sx: ev.start_x, sy: ev.start_y })
     })
     v.on_input(|move e| {
         match e.kind {
@@ -1343,13 +1343,17 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.
         .ToggleCompact => {
             switch_compact(mut s)
         }
-        .Drag { kind, dx, dy } => {
+        .Drag { kind, x, y, sx, sy } => {
             if kind == 0u8 {
                 s.drag_x = s.win_x
                 s.drag_y = s.win_y
             } else if kind == 1u8 {
-                s.win_x = s.drag_x + dx
-                s.win_y = s.drag_y + dy
+                // Pointer coordinates are window-local, so they move with the
+                // window we reposition. Convert to screen space first: actual
+                // window origin now + pointer offset from where the drag began.
+                let (ax, ay, _aw, _ah) = devmon.win.logical_rect()
+                s.win_x = ax + (x - sx)
+                s.win_y = ay + (y - sy)
             } else if kind == 2u8 {
                 save_cfg(mut s)
             }

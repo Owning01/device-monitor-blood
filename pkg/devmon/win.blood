@@ -60,6 +60,7 @@ pub shareable extern service WinMetrics {
     fn dm_win_set_topmost(on: i32) -> i32 = "dm_win_set_topmost";
     fn dm_win_enable_resize() -> i32 = "dm_win_enable_resize";
     fn dm_win_logical_rect(mut out: [u64]) -> i32 = "dm_win_logical_rect";
+    fn dm_win_sensors(mut out: [u64]) -> i32 = "dm_win_sensors";
 }
 
 /// Copies UTF-8 text to the Windows clipboard (CF_UNICODETEXT).
@@ -232,6 +233,45 @@ priv fn opt_pct(v: u64) -> Option<f32> {
         .Some(x) => .Some(x.to_f64().to_f32() / 100.0)
         .None => .None
     }
+}
+
+@derive(std.Show)
+pub struct HwSensors {
+    /// CPU temperature in degrees Celsius, when a sensor reports it.
+    pub cpu_temp: Option<f32> = .None
+    /// CPU package power in watts, measured by a sensor.
+    pub cpu_power: Option<f32> = .None
+    /// Fan speeds in RPM.
+    pub fans: Vec<f32> = []
+}
+
+/// CPU temperature/power and fans from the hardware sensor bridge (AIDA64,
+/// LibreHardwareMonitor/OpenHardwareMonitor, MSI Afterburner). Refreshed on a
+/// background thread in win_metrics.c; absent fields mean no sensor.
+pub fn hw_sensors() -> HwSensors needs { WinMetrics } {
+    let out = std.Vec.filled(16, 0u64)
+    let sl = std.Vec.view_of_mut(mut out)
+    let n = WinMetrics.dm_win_sensors(mut sl)
+    let res = HwSensors {}
+    if n >= 16 {
+        match opt_pct(out[0]) {
+            .Some(v) => res.cpu_temp = .Some(v)
+            .None => ()
+        }
+        match opt_pct(out[1]) {
+            .Some(v) => res.cpu_power = .Some(v)
+            .None => ()
+        }
+        let nf = out[6]
+        let cap = if nf > 8u64 { 8u64 } else { nf }
+        for i in 0..cap {
+            match opt_pct(out[7 + i]) {
+                .Some(v) => res.fans.push(v)
+                .None => ()
+            }
+        }
+    }
+    res
 }
 
 /// NVML + NVAPI: usage, temperatures, memory, power, fan and clocks per card.

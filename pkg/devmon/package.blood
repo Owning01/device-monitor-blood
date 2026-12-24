@@ -6,7 +6,7 @@ Package {
         symbols: ["dm_win_*"]
         windows: Link {
             c_sources: ["win_metrics.c"]
-            libs: ["psapi", "iphlpapi", "advapi32", "kernel32", "user32", "shell32", "gdi32"]
+            libs: ["psapi", "iphlpapi", "advapi32", "kernel32", "user32", "shell32", "gdi32", "ole32", "oleaut32", "wbemuuid"]
         }
     } }
 }

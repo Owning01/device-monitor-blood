@@ -16,6 +16,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
+#include <objbase.h>
+#include <oleauto.h>
+#include <wbemidl.h>
 
 static void dm_utf8(const wchar_t *w, char *out, int cap) {
     if (cap <= 0) return;
@@ -397,10 +401,511 @@ static int dm_nvapi_thermal(unsigned int index, const char *name, float *hotspot
     return got;
 }
 
+/* ---------- Hardware sensors: CPU temp/power, fans and GPU extras ----------
+ * Mirrors the Rust collector's Windows sources and adds MSI Afterburner:
+ *   1. AIDA64 shared memory "AIDA64_SensorValues" (temps, power, fans)
+ *   2. AIDA64 kernel driver \\.\AIDA64Driver MSR reads (temp, package power)
+ *   3. WMI ROOT\LibreHardwareMonitor or ROOT\OpenHardwareMonitor Sensor rows
+ *   4. MSI Afterburner shared memory "MAHMSharedMemory"
+ * A background thread refreshes them (cheap sources every second, WMI every
+ * three) and publishes one merged snapshot that the UI thread copies. */
+
+#define DM_HW_MAX_FANS 8
+#define DM_SENS_SLOTS 16
+
+typedef struct {
+    int cpu_temp;    // x100 degC, -1 = no reading
+    int cpu_power;   // x100 W
+    int gpu_core;    // x100 degC
+    int gpu_hot;
+    int gpu_mem;
+    int gpu_power;   // x100 W (AIDA PGPU1)
+    int board_temp;
+    int fan_n;
+    int fans[DM_HW_MAX_FANS];  // x100 RPM
+} DmHwPart;
+
+static DWORD dm_rd_u32(const unsigned char *p) { DWORD v; memcpy(&v, p, 4); return v; }
+static float dm_rd_f32(const unsigned char *p) { float v; memcpy(&v, p, 4); return v; }
+
+static void dm_hw_init(DmHwPart *p) {
+    p->cpu_temp = -1; p->cpu_power = -1; p->gpu_core = -1; p->gpu_hot = -1;
+    p->gpu_mem = -1; p->gpu_power = -1; p->board_temp = -1; p->fan_n = 0;
+    for (int i = 0; i < DM_HW_MAX_FANS; i++) p->fans[i] = -1;
+}
+
+static int dm_x100(float v) { return (int)lroundf(v * 100.0f); }
+
+static int dm_parse_num(const char *s, size_t len, float *out) {
+    char tmp[48];
+    size_t a = 0;
+    size_t b = len;
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a++;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) b--;
+    if (b <= a || b - a >= sizeof(tmp)) return 0;
+    memcpy(tmp, s + a, b - a);
+    tmp[b - a] = 0;
+    char *end = NULL;
+    double v = strtod(tmp, &end);
+    if (end == tmp || (end && *end != 0)) return 0;
+    if (!(v == v) || v > 1e30 || v < -1e30) return 0;
+    *out = (float)v;
+    return 1;
+}
+
+static int dm_aida_get(char ids[][24], float *vals, int count, const char *id, float *out) {
+    for (int i = 0; i < count; i++) {
+        if (strcmp(ids[i], id) == 0) { *out = vals[i]; return 1; }
+    }
+    return 0;
+}
+
+// AIDA64 publishes "<tag><id>ID</id><label>..</label><value>NUM</value></tag>" records.
+static void dm_read_aida_smem(DmHwPart *p) {
+    HANDLE m = OpenFileMappingW(FILE_MAP_READ, FALSE, L"AIDA64_SensorValues");
+    if (!m) return;
+    const char *view = (const char *)MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+    if (!view) { CloseHandle(m); return; }
+    char buf[32768];
+    size_t n = 0;
+    while (n + 1 < sizeof(buf) && view[n] != 0) { buf[n] = view[n]; n++; }
+    buf[n] = 0;
+    UnmapViewOfFile(view);
+    CloseHandle(m);
+    if (n == 0) return;
+
+    char ids[128][24];
+    float vals[128];
+    int count = 0;
+    const char *cur = buf;
+    while (*cur && count < 128) {
+        const char *id = strstr(cur, "<id>");
+        if (!id) break;
+        id += 4;
+        const char *ide = strchr(id, '<');
+        if (!ide) break;
+        size_t idl = (size_t)(ide - id);
+        if (idl >= 24) idl = 23;
+        const char *val = strstr(ide, "<value>");
+        if (!val) break;
+        val += 7;
+        const char *vale = strchr(val, '<');
+        if (!vale) vale = val + strlen(val);
+        char key[24];
+        memcpy(key, id, idl);
+        key[idl] = 0;
+        float fv = 0.0f;
+        if (key[0] && dm_parse_num(val, (size_t)(vale - val), &fv)) {
+            int at = -1;
+            for (int i = 0; i < count; i++) {
+                if (strcmp(ids[i], key) == 0) { at = i; break; }
+            }
+            if (at >= 0) vals[at] = fv;
+            else { memcpy(ids[count], key, idl + 1); vals[count] = fv; count++; }
+        }
+        cur = *vale ? vale : val + strlen(val);
+    }
+
+    float v = 0.0f;
+    if (dm_aida_get(ids, vals, count, "TCPUPKG", &v) || dm_aida_get(ids, vals, count, "TCPU", &v) || dm_aida_get(ids, vals, count, "TCPUDIO", &v)) {
+        p->cpu_temp = dm_x100(v);
+    }
+    if (dm_aida_get(ids, vals, count, "PCPUPKG", &v) || dm_aida_get(ids, vals, count, "PCPU", &v)) {
+        p->cpu_power = dm_x100(v);
+    }
+    if (dm_aida_get(ids, vals, count, "TGPU1HOT", &v)) p->gpu_hot = dm_x100(v);
+    {
+        int has = 0;
+        float best = 0.0f;
+        const char *mems[4] = { "TGPU1MEM", "TGPU1MEM1", "TGPU1MEM2", "TGPU1MEM3" };
+        for (int k = 0; k < 4; k++) {
+            if (dm_aida_get(ids, vals, count, mems[k], &v)) {
+                if (!has || v > best) { best = v; has = 1; }
+            }
+        }
+        if (has) p->gpu_mem = dm_x100(best);
+    }
+    if (dm_aida_get(ids, vals, count, "PGPU1", &v)) p->gpu_power = dm_x100(v);
+    {
+        float f[64];
+        int fn = 0;
+        for (int i = 0; i < count && fn < 64; i++) {
+            if (ids[i][0] == 'F' && vals[i] >= 100.0f && vals[i] <= 10000.0f) f[fn++] = vals[i];
+        }
+        for (int i = 1; i < fn; i++) {
+            float k = f[i];
+            int j = i - 1;
+            while (j >= 0 && f[j] > k) { f[j + 1] = f[j]; j--; }
+            f[j + 1] = k;
+        }
+        p->fan_n = fn < DM_HW_MAX_FANS ? fn : DM_HW_MAX_FANS;
+        for (int i = 0; i < p->fan_n; i++) p->fans[i] = dm_x100(f[i]);
+    }
+}
+
+// MSI Afterburner / RTSS hardware monitor shared memory (MAHM v2.0).
+static void dm_read_mahm(DmHwPart *p) {
+    HANDLE m = OpenFileMappingW(FILE_MAP_READ, FALSE, L"MAHMSharedMemory");
+    if (!m) return;
+    const unsigned char *view = (const unsigned char *)MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+    if (!view) { CloseHandle(m); return; }
+    MEMORY_BASIC_INFORMATION mbi;
+    SIZE_T region = 0;
+    if (VirtualQuery(view, &mbi, sizeof(mbi)) && mbi.RegionSize > 0) region = mbi.RegionSize;
+    if (region >= 32) {
+        DWORD sig = dm_rd_u32(view + 0);
+        DWORD ver = dm_rd_u32(view + 4);
+        DWORD hdr = dm_rd_u32(view + 8);
+        DWORD num = dm_rd_u32(view + 12);
+        DWORD esz = dm_rd_u32(view + 16);
+        if (sig == 0x4D41484Du && ver >= 0x00020000u && hdr >= 32 && esz >= 1324 && num > 0 && num <= 256) {
+            if ((SIZE_T)hdr + (SIZE_T)num * esz > region) num = (DWORD)((region - hdr) / esz);
+            int global_temp = -1, core_max = -1, cpu_pw = -1, gpu_core = -1;
+            float fans[DM_HW_MAX_FANS];
+            int fn = 0;
+            for (DWORD i = 0; i < num; i++) {
+                const unsigned char *e = view + hdr + (SIZE_T)i * esz;
+                float data = dm_rd_f32(e + 1300);
+                DWORD gpu = dm_rd_u32(e + 1316);
+                DWORD id = dm_rd_u32(e + 1320);
+                if (!(data == data) || data >= 3.0e38f || data < -1.0e6f || data > 1.0e6f) continue;
+                if (id == 0x80u) {
+                    if (gpu == 0xFFFFFFFFu) global_temp = dm_x100(data);
+                    else if (gpu < 16u) { if (core_max < 0 || dm_x100(data) > core_max) core_max = dm_x100(data); }
+                } else if (id == 0x100u && gpu == 0xFFFFFFFFu) {
+                    cpu_pw = dm_x100(data);
+                } else if (id == 0x0u && gpu == 0u) {
+                    gpu_core = dm_x100(data);
+                } else if ((id == 0x11u || id == 0x13u || id == 0x15u) && data >= 1.0f && data <= 20000.0f) {
+                    if (fn < DM_HW_MAX_FANS) fans[fn++] = data;
+                }
+            }
+            if (global_temp >= 0) p->cpu_temp = global_temp;
+            else if (core_max >= 0) p->cpu_temp = core_max;
+            if (cpu_pw >= 0) p->cpu_power = cpu_pw;
+            if (gpu_core >= 0) p->gpu_core = gpu_core;
+            p->fan_n = fn;
+            for (int i = 0; i < fn; i++) p->fans[i] = dm_x100(fans[i]);
+        }
+    }
+    UnmapViewOfFile(view);
+    CloseHandle(m);
+}
+
+// AIDA64 kernel driver: RDMSR through \\.\AIDA64Driver (IOCTL 0x8011204C).
+static HANDLE g_dm_msr = INVALID_HANDLE_VALUE;
+static float g_dm_tjmax = 0.0f;
+static DWORD g_dm_rapl_exp = 0;
+static int g_dm_msr_has_e = 0;
+static DWORD g_dm_msr_last_e = 0;
+static ULONGLONG g_dm_msr_last_ms = 0;
+static ULONGLONG g_dm_msr_retry_ms = 0;
+
+static int dm_msr_read(DWORD msr, unsigned long long *out) {
+    if (g_dm_msr == INVALID_HANDLE_VALUE) return 0;
+    unsigned char in[16], ou[16];
+    memset(in, 0, sizeof(in));
+    memset(ou, 0, sizeof(ou));
+    memcpy(in, &msr, 4);
+    DWORD got = 0;
+    if (!DeviceIoControl(g_dm_msr, 0x8011204Cu, in, (DWORD)sizeof(in), ou, (DWORD)sizeof(ou), &got, NULL)) return 0;
+    if (got < 12) return 0;
+    DWORD lo = dm_rd_u32(ou + 4);
+    DWORD hi = dm_rd_u32(ou + 8);
+    *out = ((unsigned long long)hi << 32) | (unsigned long long)lo;
+    return 1;
+}
+
+static int dm_msr_temp(unsigned long long raw, float tjmax) {
+    float d = (float)((raw >> 16) & 0x7Fu);
+    if (d == 0.0f) return -1;
+    float v = tjmax - d;
+    if (v < 5.0f || v > 110.0f) return -1;
+    return dm_x100(v);
+}
+
+static void dm_read_aida_drv(DmHwPart *p) {
+    ULONGLONG now = GetTickCount64();
+    if (g_dm_msr == INVALID_HANDLE_VALUE) {
+        if (g_dm_msr_retry_ms != 0 && now < g_dm_msr_retry_ms) return;
+        g_dm_msr_retry_ms = now + 10000ull;
+        HANDLE h = CreateFileW(L"\\\\.\\AIDA64Driver", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) h = CreateFileW(L"\\\\.\\AIDA64Driver", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) return;
+        g_dm_msr = h;
+        unsigned long long tgt = 0, unit = 0;
+        if (!dm_msr_read(0x1A2u, &tgt) || !dm_msr_read(0x606u, &unit)) {
+            CloseHandle(g_dm_msr);
+            g_dm_msr = INVALID_HANDLE_VALUE;
+            return;
+        }
+        float tj = (float)((tgt >> 16) & 0xFFu);
+        if (!(tj >= 60.0f && tj <= 120.0f)) {
+            CloseHandle(g_dm_msr);
+            g_dm_msr = INVALID_HANDLE_VALUE;
+            return;
+        }
+        g_dm_tjmax = tj;
+        g_dm_rapl_exp = (DWORD)((unit >> 8) & 0x1Fu);
+        g_dm_msr_has_e = 0;
+    }
+    unsigned long long raw = 0;
+    int pt = -1;
+    if (dm_msr_read(0x1B1u, &raw)) pt = dm_msr_temp(raw, g_dm_tjmax);
+    if (pt < 0 && dm_msr_read(0x19Cu, &raw)) pt = dm_msr_temp(raw, g_dm_tjmax);
+    if (pt >= 0) p->cpu_temp = pt;
+    if (dm_msr_read(0x611u, &raw)) {
+        DWORD cur = (DWORD)(raw & 0xFFFFFFFFu);
+        if (g_dm_msr_has_e) {
+            double secs = (double)(now - g_dm_msr_last_ms) / 1000.0;
+            if (secs >= 0.2 && g_dm_rapl_exp <= 20u) {
+                DWORD delta = cur - g_dm_msr_last_e;
+                double joules = (double)delta / pow(2.0, (double)g_dm_rapl_exp);
+                double w = secs > 0.0 ? joules / secs : 0.0;
+                if (w >= 0.5 && w <= 1500.0) p->cpu_power = dm_x100((float)w);
+            }
+        }
+        g_dm_msr_has_e = 1;
+        g_dm_msr_last_e = cur;
+        g_dm_msr_last_ms = now;
+    }
+}
+
+// LibreHardwareMonitor / OpenHardwareMonitor WMI Sensor table.
+static void dm_var_str(VARIANT *v, char *out, int cap) {
+    out[0] = 0;
+    if (v->vt != VT_BSTR || !v->bstrVal) return;
+    WideCharToMultiByte(CP_UTF8, 0, v->bstrVal, -1, out, cap, NULL, NULL);
+    out[cap - 1] = 0;
+}
+
+static int dm_var_num(VARIANT *v, float *out) {
+    switch (v->vt) {
+        case VT_R4: *out = v->fltVal; return 1;
+        case VT_R8: *out = (float)v->dblVal; return 1;
+        case VT_I1: *out = (float)v->cVal; return 1;
+        case VT_I2: *out = (float)v->iVal; return 1;
+        case VT_I4: *out = (float)v->lVal; return 1;
+        case VT_UI1: *out = (float)v->bVal; return 1;
+        case VT_UI2: *out = (float)v->uiVal; return 1;
+        case VT_UI4: *out = (float)v->ulVal; return 1;
+        case VT_I8: *out = (float)v->llVal; return 1;
+        case VT_UI8: *out = (float)v->ullVal; return 1;
+        case VT_BSTR: {
+            if (!v->bstrVal) return 0;
+            wchar_t *end = NULL;
+            double d = wcstod(v->bstrVal, &end);
+            if (end == v->bstrVal || !(d == d)) return 0;
+            *out = (float)d;
+            return 1;
+        }
+        default: return 0;
+    }
+}
+
+static IWbemServices *dm_wmi_connect(void) {
+    IWbemLocator *loc = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_WbemLocator, NULL, CLSCTX_INPROC_SERVER, &IID_IWbemLocator, (void **)&loc);
+    if (FAILED(hr) || !loc) return NULL;
+    IWbemServices *svc = NULL;
+    BSTR ns = SysAllocString(L"ROOT\\LibreHardwareMonitor");
+    hr = loc->lpVtbl->ConnectServer(loc, ns, NULL, NULL, NULL, 0, NULL, NULL, &svc);
+    SysFreeString(ns);
+    if (FAILED(hr) || !svc) {
+        svc = NULL;
+        ns = SysAllocString(L"ROOT\\OpenHardwareMonitor");
+        hr = loc->lpVtbl->ConnectServer(loc, ns, NULL, NULL, NULL, 0, NULL, NULL, &svc);
+        SysFreeString(ns);
+    }
+    loc->lpVtbl->Release(loc);
+    if (FAILED(hr) || !svc) return NULL;
+    CoSetProxyBlanket((IUnknown *)svc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, NULL, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE);
+    return svc;
+}
+
+static int dm_wmi_read(IWbemServices *svc, DmHwPart *p) {
+    BSTR lang = SysAllocString(L"WQL");
+    BSTR q = SysAllocString(L"SELECT Name, SensorType, Value FROM Sensor");
+    IEnumWbemClassObject *en = NULL;
+    HRESULT hr = svc->lpVtbl->ExecQuery(svc, lang, q, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, NULL, &en);
+    SysFreeString(lang);
+    SysFreeString(q);
+    if (FAILED(hr) || !en) return 0;
+    int ok = 1;
+    int best_cpu_score = 0;
+    float best_cpu = 0.0f;
+    float best_board = 0.0f;
+    int has_board = 0;
+    for (;;) {
+        IWbemClassObject *objs[16];
+        ULONG ret = 0;
+        hr = en->lpVtbl->Next(en, 5000, 16, objs, &ret);
+        if (FAILED(hr) || ret == 0) {
+            if (FAILED(hr)) ok = 0;
+            break;
+        }
+        for (ULONG i = 0; i < ret; i++) {
+            IWbemClassObject *ob = objs[i];
+            VARIANT vn, vk, vv;
+            VariantInit(&vn);
+            VariantInit(&vk);
+            VariantInit(&vv);
+            char name[160];
+            char kind[48];
+            name[0] = 0;
+            kind[0] = 0;
+            if (SUCCEEDED(ob->lpVtbl->Get(ob, L"Name", 0, &vn, NULL, NULL))) dm_var_str(&vn, name, (int)sizeof(name));
+            if (SUCCEEDED(ob->lpVtbl->Get(ob, L"SensorType", 0, &vk, NULL, NULL))) dm_var_str(&vk, kind, (int)sizeof(kind));
+            float value = 0.0f;
+            int has_val = SUCCEEDED(ob->lpVtbl->Get(ob, L"Value", 0, &vv, NULL, NULL)) && dm_var_num(&vv, &value);
+            VariantClear(&vn);
+            VariantClear(&vk);
+            VariantClear(&vv);
+            ob->lpVtbl->Release(ob);
+            if (!has_val) continue;
+            for (char *c = name; *c; c++) *c = (char)tolower((unsigned char)*c);
+            if (strcmp(kind, "Temperature") == 0) {
+                if (!(value >= 1.0f && value <= 125.0f)) continue;
+                if (strstr(name, "gpu")) {
+                    if (strstr(name, "hot") || strstr(name, "spot")) {
+                        if (p->gpu_hot < 0 || dm_x100(value) > p->gpu_hot) p->gpu_hot = dm_x100(value);
+                    } else if (strstr(name, "memory") || strstr(name, "junction")) {
+                        if (p->gpu_mem < 0 || dm_x100(value) > p->gpu_mem) p->gpu_mem = dm_x100(value);
+                    } else if (strstr(name, "core") || strstr(name, "die") || strstr(name, "edge")) {
+                        if (p->gpu_core < 0 || dm_x100(value) > p->gpu_core) p->gpu_core = dm_x100(value);
+                    }
+                    continue;
+                }
+                int score = 0;
+                if (strstr(name, "cpu package")) score = 100;
+                else if (strstr(name, "core max")) score = 95;
+                else if (strstr(name, "tctl")) score = 90;
+                else if (strstr(name, "cpu")) score = 80;
+                else if (strstr(name, "core")) score = 60;
+                else if (strstr(name, "motherboard") || strstr(name, "system")) score = -1;
+                if (score < 0) {
+                    if (!has_board || value > best_board) { best_board = value; has_board = 1; }
+                } else if (score > 0) {
+                    if (score > best_cpu_score) { best_cpu_score = score; best_cpu = value; }
+                }
+            } else if (strcmp(kind, "Power") == 0) {
+                if ((strstr(name, "cpu package") || strcmp(name, "package") == 0) && value > 0.5f) {
+                    if (p->cpu_power < 0 || dm_x100(value) > p->cpu_power) p->cpu_power = dm_x100(value);
+                }
+            } else if (strcmp(kind, "Fan") == 0) {
+                if (value > 0.0f && p->fan_n < DM_HW_MAX_FANS) p->fans[p->fan_n++] = dm_x100(value);
+            }
+        }
+    }
+    en->lpVtbl->Release(en);
+    if (ok) {
+        if (best_cpu_score > 0) p->cpu_temp = dm_x100(best_cpu);
+        if (has_board) p->board_temp = dm_x100(best_board);
+    }
+    return ok;
+}
+
+static DmHwPart g_dm_sens_pub;
+static SRWLOCK g_dm_sens_lock = SRWLOCK_INIT;
+static volatile LONG g_dm_sens_started = 0;
+
+static void dm_hw_merge(const DmHwPart *msr, const DmHwPart *lhm, const DmHwPart *aida, const DmHwPart *mahm, DmHwPart *o) {
+    dm_hw_init(o);
+    // Same precedence as the Rust collector, with Afterburner as last resort.
+    o->cpu_temp = msr->cpu_temp >= 0 ? msr->cpu_temp : lhm->cpu_temp >= 0 ? lhm->cpu_temp : aida->cpu_temp >= 0 ? aida->cpu_temp : mahm->cpu_temp;
+    o->cpu_power = msr->cpu_power >= 0 ? msr->cpu_power : lhm->cpu_power >= 0 ? lhm->cpu_power : aida->cpu_power >= 0 ? aida->cpu_power : mahm->cpu_power;
+    // GPU extras: NVAPI/NVML win in dm_win_gpus; these fill the gaps.
+    o->gpu_core = lhm->gpu_core >= 0 ? lhm->gpu_core : mahm->gpu_core;
+    o->gpu_hot = aida->gpu_hot >= 0 ? aida->gpu_hot : lhm->gpu_hot;
+    o->gpu_mem = aida->gpu_mem >= 0 ? aida->gpu_mem : lhm->gpu_mem;
+    o->gpu_power = aida->gpu_power;
+    o->board_temp = lhm->board_temp;
+    // Rust: AIDA fans override LHM's when present; Afterburner fills the rest.
+    const DmHwPart *f = aida->fan_n > 0 ? aida : (lhm->fan_n > 0 ? lhm : (mahm->fan_n > 0 ? mahm : NULL));
+    if (f) {
+        o->fan_n = f->fan_n;
+        for (int i = 0; i < f->fan_n; i++) o->fans[i] = f->fans[i];
+    }
+}
+
+static DWORD WINAPI dm_sens_thread(LPVOID param) {
+    (void)param;
+    HRESULT ci = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    (void)ci;
+    CoInitializeSecurity(NULL, (DWORD)-1, NULL, NULL, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE, NULL);
+    IWbemServices *svc = NULL;
+    DmHwPart lhm;
+    dm_hw_init(&lhm);
+    int iter = 0;
+    for (;;) {
+        DmHwPart aida, mahm, msr;
+        dm_hw_init(&aida);
+        dm_hw_init(&mahm);
+        dm_hw_init(&msr);
+        dm_read_aida_smem(&aida);
+        dm_read_mahm(&mahm);
+        dm_read_aida_drv(&msr);
+        if ((iter % 3) == 0) {
+            if (!svc) svc = dm_wmi_connect();
+            if (svc) {
+                DmHwPart cur;
+                dm_hw_init(&cur);
+                if (dm_wmi_read(svc, &cur)) lhm = cur;
+                else { svc->lpVtbl->Release(svc); svc = NULL; }
+            }
+        }
+        DmHwPart merged;
+        dm_hw_merge(&msr, &lhm, &aida, &mahm, &merged);
+        AcquireSRWLockExclusive(&g_dm_sens_lock);
+        g_dm_sens_pub = merged;
+        ReleaseSRWLockExclusive(&g_dm_sens_lock);
+        iter++;
+        Sleep(1000);
+    }
+    return 0;
+}
+
+static void dm_sens_ensure(void) {
+    if (InterlockedCompareExchange(&g_dm_sens_started, 1, 0) == 0) {
+        // Publish "no reading" defaults before the thread starts so the first
+        // copy never sees a zero-initialised (0 degC) snapshot.
+        dm_hw_init(&g_dm_sens_pub);
+        HANDLE t = CreateThread(NULL, 0, dm_sens_thread, NULL, 0, NULL);
+        if (t) CloseHandle(t);
+    }
+}
+
+static void dm_sens_copy(DmHwPart *out) {
+    AcquireSRWLockShared(&g_dm_sens_lock);
+    *out = g_dm_sens_pub;
+    ReleaseSRWLockShared(&g_dm_sens_lock);
+}
+
+// out[0]=cpu_temp, [1]=cpu_power, [2]=gpu_hot, [3]=gpu_mem, [4]=gpu_core,
+// [5]=gpu_power, [6]=fan count, [7..14]=fans (all x100, DM_NONE when absent),
+// [15]=motherboard temp.
+int32_t dm_win_sensors(uint64_t *out, uint64_t cap) {
+    if (!out || cap < DM_SENS_SLOTS) return 0;
+    dm_sens_ensure();
+    DmHwPart s;
+    dm_sens_copy(&s);
+    out[0] = s.cpu_temp >= 0 ? (uint64_t)s.cpu_temp : DM_NONE;
+    out[1] = s.cpu_power >= 0 ? (uint64_t)s.cpu_power : DM_NONE;
+    out[2] = s.gpu_hot >= 0 ? (uint64_t)s.gpu_hot : DM_NONE;
+    out[3] = s.gpu_mem >= 0 ? (uint64_t)s.gpu_mem : DM_NONE;
+    out[4] = s.gpu_core >= 0 ? (uint64_t)s.gpu_core : DM_NONE;
+    out[5] = s.gpu_power >= 0 ? (uint64_t)s.gpu_power : DM_NONE;
+    out[6] = (uint64_t)s.fan_n;
+    for (int i = 0; i < DM_HW_MAX_FANS; i++) out[7 + i] = i < s.fan_n ? (uint64_t)s.fans[i] : DM_NONE;
+    out[15] = s.board_temp >= 0 ? (uint64_t)s.board_temp : DM_NONE;
+    return DM_SENS_SLOTS;
+}
+
 // names: stride bytes per GPU; rows: 10 u64 per GPU:
 // [usage*100, temp_core*100, temp_hotspot*100, temp_mem*100, mem_used, mem_total, power_mw, power_limit_mw, fan, clock_mhz]
 int dm_win_gpus(uint8_t *names, uint64_t names_len, uint64_t *rows, uint64_t rows_len) {
     if (!names || !rows || rows_len < 10) return 0;
+    dm_sens_ensure();
     dm_nvml_load();
     dm_nvapi_load();
     if (!g_nvml.ok) return 0;
@@ -430,6 +935,18 @@ int dm_win_gpus(uint8_t *names, uint64_t names_len, uint64_t *rows, uint64_t row
         if (dm_nvapi_thermal(i, nm, &hot, &memt)) {
             if (hot > 0.0f) r[2] = (uint64_t)(hot * 100.0f);
             if (memt > 0.0f) r[3] = (uint64_t)(memt * 100.0f);
+        }
+        // Sensor extras (AIDA64 / LibreHardwareMonitor / Afterburner) fill the
+        // gaps NVML and NVAPI leave; single-card sensors apply to the first GPU
+        // like LibreHardwareMonitor in the Rust collector.
+        if (i == 0) {
+            DmHwPart sx;
+            dm_sens_copy(&sx);
+            if (r[1] == DM_NONE && sx.gpu_core >= 0) r[1] = (uint64_t)sx.gpu_core;
+            if (r[2] == DM_NONE && sx.gpu_hot >= 0) r[2] = (uint64_t)sx.gpu_hot;
+            if (r[3] == DM_NONE && sx.gpu_mem >= 0) r[3] = (uint64_t)sx.gpu_mem;
+            // x100 W -> mW
+            if (r[6] == DM_NONE && sx.gpu_power >= 0) r[6] = (uint64_t)sx.gpu_power * 10ull;
         }
         DM_NVML_MEM m;
         if (g_nvml.meminfo && g_nvml.meminfo(dev, &m) == 0) { r[4] = m.used; r[5] = m.total; }

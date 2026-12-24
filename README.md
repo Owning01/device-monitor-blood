@@ -85,6 +85,8 @@ clang y MSVC); ajustalas si cambian. El build pide `blood pkg lock && blood pkg 
   (probar conexión), medidor de velocidad (`↓ N Mbps   ↑ M Mbps` en RED y en Detalles), atajos de
   teclado, scroll de la lista principal y modales.
 
+- Sensores de CPU: temperatura y potencia medidas desde MSI Afterburner (`MAHMSharedMemory`), además de las mismas fuentes que el Rust (WMI `ROOT\LibreHardwareMonitor`/`ROOT\OpenHardwareMonitor`, memoria compartida `AIDA64_SensorValues` y driver `\\.\AIDA64Driver`). En esta máquina el Rust muestra "sin sensor" porque no hay AIDA64 ni LibreHardwareMonitor; la Blood muestra la temperatura que publica Afterburner (p. ej. 48 °C).
+
 ## Paridad con el Rust
 
 | Área | Rust | Blood |
@@ -97,7 +99,7 @@ clang y MSVC); ajustalas si cambian. El build pide `blood pkg lock && blood pkg 
 | Equipos remotos HTTP y SSH (no bloqueante) | sí | sí |
 | Medidor de velocidad | sí | sí |
 | Bandeja, instancia única, LLM local | sí | sí |
-| Colector local | Windows (sysinfo + WMI + NVML + AIDA + MSR) | Windows (contadores + NVML/NVAPI + WMI) y Linux (`/proc`) |
+| Colector local | Windows (sysinfo + WMI + NVML + AIDA + MSR) | Windows (contadores + NVML/NVAPI + WMI LHM/OHM + AIDA64 smem y driver MSR + MSI Afterburner MAHM) y Linux (`/proc`) |
 | Tema, textos ES/EN, config compatible | sí | sí |
 
 Diferencias que quedan (cosméticas):
@@ -129,3 +131,6 @@ Diferencias que quedan (cosméticas):
 - Los paquetes (`pkg/`) se montan en `.blood/pkgs`; sobre `/mnt/g` el mount no coincide con el
   lock -> correr en `~/devmon`.
 - `pkg/ui` se valida por hash: no se parchea.
+- La app Windows se compila como subsistema CONSOLA (abre una ventana de Windows Terminal): `build-app-win.cmd` llama a `scripts/gui-subsystem.ps1`, que cambia el campo `Subsystem` del PE de 3 a 2 (GUI).
+- `ui.DragEvent` (`x`, `y`, `dx`, `dy`) viene en puntos relativos a la ventana: al mover la ventana el origen cambia y `win_x = drag_x + dx` realimenta el arrastre (la ventana se va ~3x más rápido que el cursor). Usar `ax + (x - start_x)` con `ax` = origen real (`devmon.win.logical_rect()`).
+- Las interfaces COM en C usan el orden real de la vtable: `IEnumWbemClassObject::Next(en, timeout, count, objs, &ret)` (timeout antes de count) y `CoSetProxyBlanket` necesita `(IUnknown *)svc`.
