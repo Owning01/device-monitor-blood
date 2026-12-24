@@ -257,7 +257,7 @@ pub fn field(mut v: ui.View<devmon.app.Msg>, key: str, x: f32, y: f32, w: f32, h
         }
     })
     let border = if focused { devmon.app.theme.text() } else { devmon.app.theme.border() }
-    let fst = v.style(ui.Style.plain().with_bg(ui.Color.srgb(0x0b, 0x0b, 0x0b, 1.0)).with_radius(4.0).with_border(1.0, border))
+    let fst = v.style(ui.Style.plain().with_bg(ui.Color.srgb(0x08, 0x11, 0x1a, 1.0)).with_radius(4.0).with_border(1.0, border))
     devmon.app.uix.rect_at(mut v, "${key}-bg", x, y, w, h, fst)
     let cy = y + h * 0.5
     let tw = w - pad_x * 2.0

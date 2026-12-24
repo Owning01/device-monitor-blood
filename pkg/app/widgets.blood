@@ -21,14 +21,14 @@ pub fn button(mut v: ui.View<devmon.app.Msg>, key: str, x: f32, y: f32, w: f32, 
     } else if kind == 1u8 {
         if hot { devmon.app.theme.hover() } else { ui.Color.clear() }
     } else if kind == 2u8 {
-        if hot { devmon.app.theme.accent() } else { ui.Color.srgb(130, 120, 209, 1.0) }
+        if hot { devmon.app.theme.accent() } else { devmon.app.theme.accent_dim() }
     } else {
         if hot { devmon.app.theme.close_red() } else { devmon.app.theme.surface2() }
     }
     let fg = if kind == 1u8 {
         if hot { devmon.app.theme.text() } else { devmon.app.theme.text2() }
     } else if kind == 2u8 {
-        ui.Color.srgb(255, 255, 255, 1.0)
+        devmon.app.theme.ink()
     } else {
         devmon.app.theme.text()
     }
@@ -115,7 +115,7 @@ pub fn modal_backdrop(mut v: ui.View<devmon.app.Msg>, win_w: f32, win_h: f32) {
     let plain = v.style(ui.Style.plain())
     devmon.app.uix.box_at(mut v, "modal-backdrop", 0.0, 0.0, win_w, win_h, plain, |mut _v| ())
     v.on_click(devmon.app.Msg.CloseTopModal)
-    let dim = v.style(ui.Style.plain().with_bg(ui.Color.srgb(0, 0, 0, 0.392)))
+    let dim = v.style(ui.Style.plain().with_bg(ui.Color.srgb(2, 8, 14, 0.5)))
     devmon.app.uix.rect_at(mut v, "modal-dim", 0.0, 0.0, win_w, win_h, dim)
 }
 

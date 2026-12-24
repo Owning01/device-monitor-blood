@@ -1344,8 +1344,8 @@ static void dm_widen(const uint8_t *s, uint64_t len, wchar_t *dst, int cap) {
     dst[n] = 0;
 }
 
-// 32x32 rounded square with the blue accent ring, drawn heavier so it still
-// reads at 16 px in the notification area (same shape as the Rust tray icon).
+// 32x32 rounded square with the aqua accent ring, drawn heavier so it still
+// reads at 16 px in the notification area.
 static HICON dm_make_tray_icon(void) {
     const int size = 32;
     const float center = 16.0f, inner_r = 7.0f, ring_r = 11.0f, ring_half = 2.0f, corner = 5.0f;
@@ -1378,9 +1378,9 @@ static HICON dm_make_tray_icon(void) {
             float qy = ay > 0.0f ? ay : 0.0f;
             if (sqrtf(qx * qx + qy * qy) > corner) continue;
             uint8_t rr, gg, bb;
-            if (fabsf(r - ring_r) < ring_half) { rr = 0x39; gg = 0x87; bb = 0xe5; }
-            else if (r < inner_r) { rr = 0x1a; gg = 0x1a; bb = 0x19; }
-            else { rr = 0x0d; gg = 0x0d; bb = 0x0d; }
+            if (fabsf(r - ring_r) < ring_half) { rr = 0x2f; gg = 0xd5; bb = 0xc8; }
+            else if (r < inner_r) { rr = 0x11; gg = 0x1d; bb = 0x2a; }
+            else { rr = 0x0a; gg = 0x11; bb = 0x19; }
             uint8_t *o = px + ((size_t)y * (size_t)size + (size_t)x) * 4u;
             o[0] = bb; o[1] = gg; o[2] = rr; o[3] = 255u;
         }

@@ -1,136 +1,47 @@
-# Device Monitor en Blood
+# Device Monitor
 
-Recreación en [Blood](https://github.com/anomalyco/blood) (v0.0.19) del widget **Device Monitor**
-que vive en `G:\Proyectos\_herramientas\WidgetRecursos` (Rust + egui): una app nativa de
-Windows con la misma ventana, tarjetas, menús y funciones, más la CLI/agente HTTP que ya existía.
+Widget de escritorio para Windows que muestra en vivo el estado de tu PC y de los equipos que le sumes (por HTTP o SSH): CPU, GPU, memoria, discos, red, temperatura, consumo y procesos, en tarjetas con un gráfico de historial.
 
-El código es el mismo para los dos sistemas; cambia el colector de métricas: en Windows se usan
-los contadores nativos (`win_metrics.c`), en Linux `/proc` y `/sys`.
+Escrito en [Blood](https://github.com/anomalyco/blood) (UI con `pkg/ui`) y C para los contadores de Windows. Un solo `.exe` de ~2,5 MB, sin instalador ni dependencias externas.
 
-## Paquetes
+![Device Monitor](docs/screenshot-main.png)
 
-`workspace.blood` tiene dos miembros.
+## Qué hace
 
-### `pkg/devmon` (librería + CLI + agente, entry `devmon.main`)
+- **Una tarjeta por equipo**: medidores de CPU, GPU (uso y VRAM) y memoria, leyenda con temperatura, gráfico de historial con crosshair y tooltip, grilla de datos (CPU, consumo, GPU, VRAM, red, disco) y panel **Detalles**.
+- **Sensores**: temperatura y potencia de CPU (MSI Afterburner, AIDA64 o LibreHardwareMonitor), punto caliente y memoria de GPU, ventiladores (RPM) y reparto del consumo.
+- **Varios equipos**: el local, remotos por HTTP (con token) o por SSH, y un medidor de velocidad de red.
+- **Procesos**: los más pesados por CPU o memoria, con opción de agrupar, terminar o abrir la carpeta.
+- **Ventana**: sin marco, se arrastra desde la barra de título, se redimensiona desde los bordes, modo compacto, siempre visible, bandeja del sistema e instancia única.
+- **Ajustes**: °C/°F, rango del gráfico (10 min, 60 min o 6 h), intervalo de sondeo, español/inglés, y mostrar/ocultar/renombrar cada parte de la tarjeta.
+- **CLI y agente HTTP** (`devmon-cli.exe`) para consultar las métricas desde la terminal o compartirlas con otro equipo.
 
-| Archivo | Equivalente Rust | Contenido |
-| --- | --- | --- |
-| `model.blood` | `devmon-core/model.rs` | `Snapshot`, `Cpu`, `Memory`, `Gpu`, `Disk`, `Net`, `DiskIo`, `Power`, `Vps`, `Process`, `FormFactor` (mismo JSON camelCase que el agente Rust). |
-| `format.blood` | `devmon-core/format.rs` | `bytes`, `pair_bytes`, `rate`, `uptime`, `temp` (°C/°F), `watts`, `pct`, `mhz`, `fixed`. |
-| `power.blood` | `devmon-core/power.rs` | `cpu_tdp` y `estimate` (medido si hay sensor, si no por carga, PSU 88 %). |
-| `config.blood` | `devmon-core/config.rs` | `Config`, `Layout` (ocultar/renombrar), `Source` (local/HTTP/SSH), `Range`, `normalize`, `load`/`save` con `write_atomic`. Ruta: `%APPDATA%\devmon-blood\config.json`. |
-| `state.blood` | `devmon-widget/state.rs` | `DeviceState`, historial de `Sample` (tope 10 800), fallos consecutivos sin parpadeo, `is_stale`, subtítulos. |
-| `text.blood` | `devmon-widget/text.rs` | Traducciones ES/EN (español por defecto) y oraciones armadas en runtime. |
-| `http.blood` | `devmon-core/http.rs` | `parse_url`, `request`, `content_length`, `decode_chunked`, `parse_response`. |
-| `netpoll.blood` | — | Cliente HTTP no bloqueante (connect + request con deadlines) para los equipos remotos. |
-| `ssh.blood` | `devmon-widget` (`run_ssh`) | Sondeo por SSH con `ssh.exe` (oculto, timeout 12 s) y extracción del JSON. |
-| `speed.blood` | `devmon-core/speed.rs` | Medidor de velocidad (descarga/subida contra los puertos de prueba). |
-| `collect.blood` | `devmon-sys/*` | Colector Linux (`/proc`, `/sys`, `df`) y parte Windows (del lado C). |
-| `win_metrics.c` | `devmon-sys/*` + tray/llm/instance | FFI nativo: colector Windows (CPU, memoria, GPU, discos, red, procesos, sensores), clipboard, SSH, bandeja, LLM local, instancia única, ventana (minimizar, topmost, resize por bordes). |
-| `win.blood` | — | Envoltorios Blood del FFI anterior. |
-| `agent.blood` | `devmon-agent/server.rs` | Respuestas HTTP del agente y chequeo del token. |
-| `llm.blood` | `devmon-widget/llm.rs` | `running` (TCP a 127.0.0.1:8080), `start`, `stop`, etiqueta del menú. |
-| `card.blood` | `devmon-widget/card.rs` (datos) | Filas de datos (`stats`), `details`, textos de red/velocidad. |
-| `render.blood` | `devmon-widget/card.rs` + `widgets.rs` | La tarjeta como texto para la CLI. |
-| `main.blood` | `devmon-widget/main.rs` | CLI y bucle del agente. |
-| `*_tests.blood` | tests de cada crate | 64 tests. |
+## Capturas
 
-### `pkg/app` (entry `devmon.app.main`)
-
-Ventana nativa de Windows con `pkg/ui` + `ui.app`, calcada del widget egui:
-
-| Archivo | Qué hace |
+| Detalles | Procesos |
 | --- | --- |
-| `main.blood` | Estado, mensajes, bucle de sondeo (local + HTTP + SSH no bloqueantes), ventana (`FloatingPanel`), titlebar (logo, nombre, "N de M equipos en línea", +, refrescar, layout, ajustes, minimizar, cerrar), bandeja e instancia única, atajos, `fit_compact`. |
-| `cardview.blood` | Tarjeta: cabecera, tres medidores de 270° con pistas, leyenda, chip de rango, sparkline con crosshair + tooltip, grilla de datos, "Detalles" y sus filas. |
-| `paint.blood` | Medidores (arcos), puntos y el gráfico de líneas con grilla y huecos; elección de la muestra bajo el cursor. |
-| `popups.blood` | Menú de dispositivos, menú de la tarjeta (⋯), menú de rango. |
-| `settings.blood` | Panel de ajustes (unidades, rango, intervalo, siempre visible, compacto, personalizar, idioma, equipos, ruta del config). |
-| `editor.blood` | Editor de layout (mostrar/ocultar y renombrar cada parte de la tarjeta). |
-| `processes.blood` | Modal de procesos: búsqueda, orden CPU/Memoria/Nombre, agrupar, terminar o abrir carpeta. |
-| `form.blood` | Modal Agregar/Editar equipo (local, HTTP, SSH, probar conexión, copiar comando). |
-| `widgets.blood`, `icons.blood`, `uix.blood`, `theme.blood` | Botones, interruptores, campos, iconos vectoriales, posicionamiento absoluto, paleta del tema. |
+| ![Detalles](docs/screenshot-details.png) | ![Procesos](docs/screenshot-processes.png) |
 
-## Cómo compilar
+## Descargar
 
-**WSL (check, tests y CLI):**
+Windows 10/11 de 64 bits. Bajá **Device Monitor Blood.exe** de la sección **Releases** y abrilo: no hace falta instalarlo. La configuración se guarda en `%APPDATA%\devmon-blood\config.json`.
 
-```sh
-wsl -d archlinux -- sh /mnt/g/Proyectos/_herramientas/device-monitor-blood/scripts/wsl.sh all
-wsl -d archlinux -- sh /mnt/g/Proyectos/_herramientas/device-monitor-blood/scripts/wsl.sh run show --expanded
-```
+## Compilar
 
-**Windows (app nativa):**
+Requiere [Blood](https://github.com/anomalyco/blood) 0.0.19 y, en Windows, clang + MSVC Build Tools (los `scripts\*.cmd` traen las rutas de mi máquina; ajustalas a las tuyas).
 
 ```bat
-scripts\build-app-win.cmd    & rem -> build\devmon-app.exe
-scripts\build-cli-win.cmd    & rem -> build\devmon-cli.exe
+scripts\build-app-win.cmd   :: widget -> build\devmon-app.exe
+scripts\build-cli-win.cmd   :: CLI + agente -> build\devmon-cli.exe
 ```
 
-Los `.cmd` apuntan a las rutas de las herramientas en esta máquina (`G:\Dev\blood-win\src`,
-clang y MSVC); ajustalas si cambian. El build pide `blood pkg lock && blood pkg fetch` y deja
-`package.lock` como está en git.
+En Linux/WSL (check, tests y CLI):
 
-## Verificado en esta máquina
+```sh
+sh scripts/wsl.sh all
+```
 
-- `blood check`: ok. `blood test`: 64/64.
-- App Windows: ventana sin marco (esquinas redondeadas, borde 1 pt), arrastre por la barra de
-  título, resize por los cuatro bordes y esquinas (con cursor, mínimo 340x400 pt), minimizar,
-  ocultar a la bandeja con X/Alt+F4, instancia única (un segundo lanzamiento muestra la ventana
-  existente en <1 s), "Siempre visible" (topmost), menú de la bandeja con icono propio y textos
-  traducidos, encendido/apagado del LLM local.
-- Tarjetas en vivo: local (Windows real) y remotas HTTP/SSH; medidores, sensores, sparkline con
-  historial, crosshair y tooltip, grilla de datos, "Detalles", estados sin conexión y "visto hace".
-- Menús, ajustes, editor de layout, modal de procesos (terminar y revelar), formulario de equipo
-  (probar conexión), medidor de velocidad (`↓ N Mbps   ↑ M Mbps` en RED y en Detalles), atajos de
-  teclado, scroll de la lista principal y modales.
+## Estructura
 
-- Sensores de CPU: temperatura y potencia medidas desde MSI Afterburner (`MAHMSharedMemory`), además de las mismas fuentes que el Rust (WMI `ROOT\LibreHardwareMonitor`/`ROOT\OpenHardwareMonitor`, memoria compartida `AIDA64_SensorValues` y driver `\\.\AIDA64Driver`). En esta máquina el Rust muestra "sin sensor" porque no hay AIDA64 ni LibreHardwareMonitor; la Blood muestra la temperatura que publica Afterburner (p. ej. 48 °C).
-
-## Paridad con el Rust
-
-| Área | Rust | Blood |
-| --- | --- | --- |
-| Ventana: tamaño, posición, arrastre, resize, minimizar, cerrar a bandeja, topmost | sí | sí |
-| Titlebar: logo, nombre, contador, +, refrescar, layout, ajustes, minimizar, cerrar | sí | sí |
-| Tarjeta: medidores, leyendas, chip de rango, sparkline + hover, datos, detalles | sí | sí |
-| Modo compacto con selector de equipos y ajuste automático de alto | sí | sí |
-| Menús (equipos, tarjeta, rango), ajustes, editor de layout, procesos, formulario | sí | sí |
-| Equipos remotos HTTP y SSH (no bloqueante) | sí | sí |
-| Medidor de velocidad | sí | sí |
-| Bandeja, instancia única, LLM local | sí | sí |
-| Colector local | Windows (sysinfo + WMI + NVML + AIDA + MSR) | Windows (contadores + NVML/NVAPI + WMI LHM/OHM + AIDA64 smem y driver MSR + MSI Afterburner MAHM) y Linux (`/proc`) |
-| Tema, textos ES/EN, config compatible | sí | sí |
-
-Diferencias que quedan (cosméticas):
-
-- **Cursor**: `pkg/ui` 0.0.19 no expone cambiar el cursor de puntero; los botones y celdas
-  clicables no muestran la mano (egui sí con `PointingHand`).
-- El tooltip del gráfico se dibuja como nodos encima del chart (el canvas de `pkg/ui` no tiene
-  texto ni rect relleno); se ve igual que el del painter de egui.
-
-## Trampas de Blood que aparecieron
-
-- `let mut` no existe: `let` ya es mutable hasta que lo prestás.
-- `str + str` no existe: interpolación `"${a}${b}"`.
-- `if let` no existe: `match`.
-- Los parámetros son préstamos de lectura: para guardarlos en un struct hay que `.clone()` o `move`.
-- Los structs con campos por defecto se escriben `pub campo: tipo = default`; sin imports.
-- `needs { }` va antes de `fails { }`; el overflow de enteros es trap.
-- `catch { e => ... }` funciona como catch-all con identificador.
-- `provide { }` no acepta `std.sys.Net`: cada función declara `needs` y propaga.
-- Un nodo con tamaño `Fixed` resta su `padding` del ancho disponible para los hijos: los textos con
-  `Hug` miden 0 y desaparecen. Para desplazar un bloque de tamaño fijo, la posición va en un
-  contenedor `Hug` por fuera (lo que hace `uix.at`).
-- `v.text` sin tamaño fijo depende de la medición del shaper: si el nodo queda sin ancho, no se pinta.
-- `std.sys.Net.Connect_finish` sobre un socket pendiente devuelve `Invalid argument` en Windows:
-  tratarlo como pendiente.
-- La ventana en Windows no debe usar `WS_THICKFRAME` con `pkg/ui`: `AdjustWindowRectExForDpi` agranda
-  el marco; el resize propio va por subclass de `WM_NCHITTEST` + `SetWindowPos`.
-- `GetDpiForWindow` no existe con `WINVER` 0x0601: cargarla dinámicamente con `GetProcAddress`.
-- Los paquetes (`pkg/`) se montan en `.blood/pkgs`; sobre `/mnt/g` el mount no coincide con el
-  lock -> correr en `~/devmon`.
-- `pkg/ui` se valida por hash: no se parchea.
-- La app Windows se compila como subsistema CONSOLA (abre una ventana de Windows Terminal): `build-app-win.cmd` llama a `scripts/gui-subsystem.ps1`, que cambia el campo `Subsystem` del PE de 3 a 2 (GUI).
-- `ui.DragEvent` (`x`, `y`, `dx`, `dy`) viene en puntos relativos a la ventana: al mover la ventana el origen cambia y `win_x = drag_x + dx` realimenta el arrastre (la ventana se va ~3x más rápido que el cursor). Usar `ax + (x - start_x)` con `ax` = origen real (`devmon.win.logical_rect()`).
-- Las interfaces COM en C usan el orden real de la vtable: `IEnumWbemClassObject::Next(en, timeout, count, objs, &ret)` (timeout antes de count) y `CoSetProxyBlanket` necesita `(IUnknown *)svc`.
+- `pkg/app`: interfaz nativa con `pkg/ui` (tarjetas, gráfico, menús, ajustes, editor de layout, procesos, formulario y tema).
+- `pkg/devmon`: modelo, colector, historial, configuración, agente HTTP, CLI y el colector de Windows (`win_metrics.c`).

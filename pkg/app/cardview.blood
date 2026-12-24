@@ -329,7 +329,7 @@ priv fn content(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State, ix: u64, in
         } else {
             .None
         }
-        let hover_ink = ui.Color.srgb(0x61, 0x61, 0x5b, 1.0)
+        let hover_ink = ui.Color.srgb(0x7d, 0x93, 0xa8, 1.0)
         devmon.app.uix.chart_at(mut v, "chart", inner_x, chart_y, inner_w, chart_h, |mut c| {
             devmon.app.paint.chart(mut c, inner_w, chart_h, history, span, now_ms, poll_secs, devmon.app.theme.cpu(), devmon.app.theme.gpu(), devmon.app.theme.mem(), devmon.app.theme.grid(), devmon.app.theme.axis(), hover, hover_ink)
         }, |move e| {
@@ -387,7 +387,7 @@ priv fn content(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State, ix: u64, in
                     let top = chart_y - th - 2.0
                     let sh_st = v.style(ui.Style.plain().with_bg(ui.Color.srgb(0, 0, 0, 0.35)).with_radius(8.0))
                     devmon.app.uix.box_at(mut v, "tip-sh", left, top + 2.0, tw, th, sh_st, |mut _v| ())
-                    let tip_st = v.style(ui.Style.plain().with_bg(ui.Color.srgb(0x0b, 0x0b, 0x0b, 1.0)).with_radius(8.0).with_border(1.0, devmon.app.theme.border()))
+                    let tip_st = v.style(ui.Style.plain().with_bg(ui.Color.srgb(0x08, 0x11, 0x1a, 1.0)).with_radius(8.0).with_border(1.0, devmon.app.theme.border()))
                     devmon.app.uix.box_at(mut v, "tip-bg", left, top, tw, th, tip_st, |mut _v| ())
                     let st1 = v.style(devmon.app.theme.text_style(10.5, devmon.app.theme.text()))
                     devmon.app.uix.text_at(mut v, "tip-l1", left + 9.0, top + 9.0, l1, st1)
