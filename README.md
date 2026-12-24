@@ -24,7 +24,9 @@ Escrito en [Blood](https://github.com/anomalyco/blood) (UI con `pkg/ui`) y C par
 
 ## Descargar
 
-Windows 10/11 de 64 bits. Bajá **Device Monitor Blood.exe** de la sección **Releases** y abrilo: no hace falta instalarlo. La configuración se guarda en `%APPDATA%\devmon-blood\config.json`.
+Windows 10/11 de 64 bits. Bajá **DeviceMonitorBlood.exe** desde [Releases](https://github.com/Owning01/device-monitor-blood/releases) y abrilo: no hace falta instalarlo. La configuración se guarda en `%APPDATA%\devmon-blood\config.json`.
+
+También está `devmon-cli.exe` (CLI y agente HTTP) en la misma descarga.
 
 ## Compilar
 
