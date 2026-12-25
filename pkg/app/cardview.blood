@@ -159,27 +159,28 @@ priv fn content(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State, ix: u64, in
 
     // ---- gauges ----------------------------------------------------------
     let y = header_y + HEADER_H + GAP
-    let snap: Option<devmon.model.Snapshot> = dev.snapshot.clone()
-    let has_snap = snap is .Some(_)
-    let cpu_usage: Option<f32> = match snap.clone() {
+    // Read what the gauges need straight from the device's snapshot: cloning
+    // it would copy the whole process table on every frame.
+    let has_snap = dev.snapshot is .Some(_)
+    let cpu_usage: Option<f32> = match dev.snapshot {
         .Some(s2) => s2.cpu.usage
         .None => .None
     }
-    let cpu_temp: Option<f32> = match snap.clone() {
+    let cpu_temp: Option<f32> = match dev.snapshot {
         .Some(s2) => s2.cpu.temp
         .None => .None
     }
-    let mem_total: u64 = match snap.clone() {
+    let mem_total: u64 = match dev.snapshot {
         .Some(s2) => s2.memory.total
         .None => 0
     }
-    let mem_pct: Option<f32> = match snap.clone() {
+    let mem_pct: Option<f32> = match dev.snapshot {
         .Some(s2) => {
             if s2.memory.total == 0 { .None } else { .Some(s2.mem_percent()) }
         }
         .None => .None
     }
-    let mem_pair: str = match snap.clone() {
+    let mem_pair: str = match dev.snapshot {
         .Some(s2) => devmon.format.pair_bytes(s2.memory.used, s2.memory.total)
         .None => "—"
     }
@@ -187,7 +188,7 @@ priv fn content(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State, ix: u64, in
     let gpu_val: Option<f32> = .None
     let gpu_temp: Option<f32> = .None
     let gpu_suffix: Option<str> = .None
-    match snap.clone() {
+    match dev.snapshot {
         .Some(s2) => {
             match s2.primary_gpu() {
                 .Some(g) => {
@@ -319,19 +320,18 @@ priv fn content(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State, ix: u64, in
         devmon.app.uix.text_left_center(mut v, "range-text", chip_x + 7.0, ly, rw + 2.0, range_text, 11.0, ui.FACE_REGULAR, devmon.app.theme.muted())
         devmon.app.uix.icon_at(mut v, "range-ic", chip_x + chip_w - 8.0 - 4.5, ly - 4.5, 9.0, .ChevronDown, devmon.app.theme.muted(), 1.3)
         // Sparkline (with the hover crosshair and tooltip of the original).
-        let history = dev.history.clone()
         let span = s.cfg.range.seconds().to_f64()
         let now_ms = s.now_ms
         let poll_secs = s.cfg.poll_secs
         let hovering = s.chart_hover_ix == ix.to_i64()
         let hover: Option<devmon.app.paint.ChartHover> = if hovering {
-            devmon.app.paint.chart_pick(inner_w, chart_h, history.clone(), span, now_ms, s.chart_hx, s.chart_hy)
+            devmon.app.paint.chart_pick(inner_w, chart_h, dev.history.view_of(), span, now_ms, s.chart_hx, s.chart_hy)
         } else {
             .None
         }
         let hover_ink = ui.Color.srgb(0x7d, 0x93, 0xa8, 1.0)
         devmon.app.uix.chart_at(mut v, "chart", inner_x, chart_y, inner_w, chart_h, |mut c| {
-            devmon.app.paint.chart(mut c, inner_w, chart_h, history, span, now_ms, poll_secs, devmon.app.theme.cpu(), devmon.app.theme.gpu(), devmon.app.theme.mem(), devmon.app.theme.grid(), devmon.app.theme.axis(), hover, hover_ink)
+            devmon.app.paint.chart(mut c, inner_w, chart_h, dev.history.view_of(), span, now_ms, poll_secs, devmon.app.theme.cpu(), devmon.app.theme.gpu(), devmon.app.theme.mem(), devmon.app.theme.grid(), devmon.app.theme.axis(), hover, hover_ink)
         }, |move e| {
             match e.kind {
                 .Move => .Send(devmon.app.Msg.ChartHover { ix, x: e.x, y: e.y }),

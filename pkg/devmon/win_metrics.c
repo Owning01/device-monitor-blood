@@ -61,31 +61,44 @@ typedef struct {
 
 typedef LONG (WINAPI *DM_NtQSI)(ULONG, PVOID, ULONG, PULONG);
 
+static DM_NtQSI g_ntqsi = NULL;
+
+static DM_NtQSI dm_ntqsi(void) {
+    if (!g_ntqsi) {
+        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+        if (nt) g_ntqsi = (DM_NtQSI)(void *)GetProcAddress(nt, "NtQuerySystemInformation");
+    }
+    return g_ntqsi;
+}
+
+static unsigned char *g_spi_buf = NULL;
+static ULONG g_spi_size = 0;
+
 // out = [idle, kernel, user] per core; returns the number of cores.
 int dm_win_cpu_cores(uint64_t *out, uint64_t cap) {
     if (!out || cap < 3) return 0;
-    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
-    if (!nt) return 0;
-    DM_NtQSI q = (DM_NtQSI)(void *)GetProcAddress(nt, "NtQuerySystemInformation");
+    DM_NtQSI q = dm_ntqsi();
     if (!q) return 0;
-    ULONG size = 0;
-    q(8, NULL, 0, &size);
-    if (size == 0) return 0;
-    unsigned char *buf = (unsigned char *)malloc(size);
-    if (!buf) return 0;
+    if (g_spi_size == 0) {
+        ULONG size = 0;
+        q(8, NULL, 0, &size);
+        if (size == 0) return 0;
+        g_spi_buf = (unsigned char *)malloc(size);
+        if (!g_spi_buf) return 0;
+        g_spi_size = size;
+    }
     ULONG ret = 0;
-    LONG st = q(8, buf, size, &ret);
-    if (st != 0) { free(buf); return 0; }
-    int n = (int)(size / sizeof(DM_SPI));
+    LONG st = q(8, g_spi_buf, g_spi_size, &ret);
+    if (st != 0) return 0;
+    int n = (int)(g_spi_size / sizeof(DM_SPI));
     int max = (int)(cap / 3);
     if (n > max) n = max;
-    DM_SPI *p = (DM_SPI *)buf;
+    DM_SPI *p = (DM_SPI *)g_spi_buf;
     for (int i = 0; i < n; i++) {
         out[i * 3 + 0] = (uint64_t)p[i].IdleTime.QuadPart;
         out[i * 3 + 1] = (uint64_t)p[i].KernelTime.QuadPart;
         out[i * 3 + 2] = (uint64_t)p[i].UserTime.QuadPart;
     }
-    free(buf);
     return n;
 }
 
@@ -171,79 +184,155 @@ int dm_win_disks(uint8_t *names, uint64_t names_len, uint64_t *sizes, uint64_t s
 
 // out = [rx_bytes, tx_bytes] over non-loopback interfaces that are up.
 // Uses GetIfTable (32-bit counters) because netioapi.h is not in this SDK.
+static MIB_IFTABLE *g_if_tbl = NULL;
+static DWORD g_if_cap = 0;
+
 int dm_win_net(uint64_t *out, uint64_t cap) {
     if (!out || cap < 2) return 0;
     DWORD size = 0;
     if (GetIfTable(NULL, &size, FALSE) != ERROR_INSUFFICIENT_BUFFER || size == 0) return 0;
-    MIB_IFTABLE *t = (MIB_IFTABLE *)malloc(size);
-    if (!t) return 0;
-    if (GetIfTable(t, &size, FALSE) != NO_ERROR) { free(t); return 0; }
+    if (size > g_if_cap) {
+        MIB_IFTABLE *nb = (MIB_IFTABLE *)realloc(g_if_tbl, size);
+        if (!nb) return 0;
+        g_if_tbl = nb;
+        g_if_cap = size;
+    }
+    if (GetIfTable(g_if_tbl, &size, FALSE) != NO_ERROR) return 0;
     uint64_t rx = 0, tx = 0;
-    for (DWORD i = 0; i < t->dwNumEntries; i++) {
-        MIB_IFROW *r = &t->table[i];
+    for (DWORD i = 0; i < g_if_tbl->dwNumEntries; i++) {
+        MIB_IFROW *r = &g_if_tbl->table[i];
         if (r->dwType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
         if (r->dwOperStatus != 4 && r->dwOperStatus != 5) continue;
         rx += (uint64_t)r->dwInOctets;
         tx += (uint64_t)r->dwOutOctets;
     }
-    free(t);
     out[0] = rx;
     out[1] = tx;
     return 2;
 }
 
+// Process table from one NtQuerySystemInformation(SystemProcessInformation)
+// call; the executable path is cached per (pid, creation time) so a running
+// process is opened at most once.
+#define DM_PCACHE_SLOTS 1024
+typedef struct {
+    DWORD pid;
+    LONGLONG created;
+    char path[260];
+    int state; /* 0 empty, 1 path known, 2 looked up without a path */
+} DmProcPath;
+
+static DmProcPath g_pcache[DM_PCACHE_SLOTS];
+static unsigned char *g_proc_buf = NULL;
+static ULONG g_proc_cap = 0;
+
+static DmProcPath *dm_pcache_slot(DWORD pid) {
+    unsigned int i = (((unsigned int)pid * 2654435761u) >> 22) & (DM_PCACHE_SLOTS - 1u);
+    for (int k = 0; k < 64; k++) {
+        if (g_pcache[i].state == 0 || g_pcache[i].pid == pid) return &g_pcache[i];
+        i = (i + 1u) & (DM_PCACHE_SLOTS - 1u);
+    }
+    return NULL;
+}
+
+static const char *dm_proc_path(DWORD pid, LONGLONG created, char *scratch) {
+    scratch[0] = 0;
+    DmProcPath *sl = dm_pcache_slot(pid);
+    if (sl && sl->state != 0 && sl->created == created) {
+        return sl->state == 1 ? sl->path : "";
+    }
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return "";
+    wchar_t wpath[512];
+    DWORD psz = 512;
+    char full[520];
+    full[0] = 0;
+    if (QueryFullProcessImageNameW(h, 0, wpath, &psz)) dm_utf8(wpath, full, (int)sizeof(full));
+    CloseHandle(h);
+    if (sl) {
+        sl->pid = pid;
+        sl->created = created;
+        if (full[0]) {
+            strncpy(sl->path, full, sizeof(sl->path) - 1);
+            sl->path[sizeof(sl->path) - 1] = 0;
+            sl->state = 1;
+            return sl->path;
+        }
+        sl->state = 2;
+        return "";
+    }
+    if (full[0]) {
+        strncpy(scratch, full, 519);
+        scratch[519] = 0;
+        return scratch;
+    }
+    return "";
+}
+
 // names: stride bytes per process (basename, UTF-8); rows: [pid, mem_bytes, cpu_100ns] per process.
+// Offsets are SYSTEM_PROCESS_INFORMATION on x64: CreateTime 0x20, UserTime 0x28,
+// KernelTime 0x30, ImageName 0x38, UniqueProcessId 0x50, WorkingSetSize 0x90.
 int dm_win_procs(uint8_t *names, uint64_t names_len, uint64_t *rows, uint64_t rows_len) {
     if (!names || !rows || rows_len < 3) return 0;
     int max_procs = (int)(rows_len / 3);
     int stride = max_procs > 0 ? (int)(names_len / (uint64_t)max_procs) : 0;
     if (stride < 16) return 0;
-    DWORD pids[2048];
-    DWORD needed = 0;
-    if (!EnumProcesses(pids, sizeof(pids), &needed)) return 0;
-    int count = (int)(needed / sizeof(DWORD));
+    DM_NtQSI q = dm_ntqsi();
+    if (!q) return 0;
+    if (!g_proc_buf) {
+        g_proc_cap = 768u * 1024u;
+        g_proc_buf = (unsigned char *)malloc(g_proc_cap);
+        if (!g_proc_buf) return 0;
+    }
+    ULONG ret = 0;
+    LONG st = q(5, g_proc_buf, g_proc_cap, &ret);
+    if (st != 0) {
+        ULONG want = g_proc_cap * 2u;
+        if (ret > want) want = ret + 65536u;
+        unsigned char *nb = (unsigned char *)realloc(g_proc_buf, want);
+        if (!nb) return 0;
+        g_proc_buf = nb;
+        g_proc_cap = want;
+        st = q(5, g_proc_buf, g_proc_cap, &ret);
+        if (st != 0) return 0;
+    }
     int out_n = 0;
-    for (int i = 0; i < count && out_n < max_procs; i++) {
-        DWORD pid = pids[i];
-        if (pid == 0) continue;
-        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pid);
-        if (!h) h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (!h) continue;
-        PROCESS_MEMORY_COUNTERS pmc;
-        pmc.cb = sizeof(pmc);
-        uint64_t mem = 0;
-        if (GetProcessMemoryInfo(h, &pmc, sizeof(pmc))) mem = (uint64_t)pmc.WorkingSetSize;
-        FILETIME c, e, k, u;
-        uint64_t cpu = 0;
-        if (GetProcessTimes(h, &c, &e, &k, &u)) {
-            cpu = (((uint64_t)k.dwHighDateTime << 32) | k.dwLowDateTime)
-                + (((uint64_t)u.dwHighDateTime << 32) | u.dwLowDateTime);
+    const unsigned char *p = g_proc_buf;
+    for (;;) {
+        ULONG next = *(const ULONG *)(p + 0x00);
+        LARGE_INTEGER created = *(const LARGE_INTEGER *)(p + 0x20);
+        LONGLONG user = *(const LONGLONG *)(p + 0x28);
+        LONGLONG kern = *(const LONGLONG *)(p + 0x30);
+        USHORT nlen = *(const USHORT *)(p + 0x38);
+        const wchar_t *nbuf = *(const wchar_t *const *)(p + 0x40);
+        DWORD pid = (DWORD)(ULONG_PTR)*(const void *const *)(p + 0x50);
+        SIZE_T ws = *(const SIZE_T *)(p + 0x90);
+        if (pid != 0 && nbuf && nlen > 0 && out_n < max_procs) {
+            char name[128];
+            int wl = (int)(nlen / sizeof(wchar_t));
+            if (wl > 126) wl = 126;
+            int n = WideCharToMultiByte(CP_UTF8, 0, nbuf, wl, name, 127, NULL, NULL);
+            if (n > 0) {
+                name[n] = 0;
+                char *base = name;
+                for (char *s = name; *s; s++) if (*s == '\\') base = s + 1;
+                char *dst = (char *)(names + (uint64_t)out_n * (uint64_t)stride);
+                strncpy(dst, base, (size_t)stride - 1);
+                dst[stride - 1] = 0;
+                if (stride > 64) {
+                    char scratch[520];
+                    const char *full = dm_proc_path(pid, created.QuadPart, scratch);
+                    strncpy(dst + 64, full, (size_t)stride - 65);
+                    dst[stride - 1] = 0;
+                }
+                rows[out_n * 3 + 0] = (uint64_t)pid;
+                rows[out_n * 3 + 1] = (uint64_t)ws;
+                rows[out_n * 3 + 2] = (uint64_t)(user + kern);
+                out_n++;
+            }
         }
-        wchar_t path[512];
-        DWORD psz = 512;
-        char name[128];
-        name[0] = 0;
-        if (QueryFullProcessImageNameW(h, 0, path, &psz)) {
-            wchar_t *base = path;
-            for (wchar_t *q = path; *q; q++) if (*q == L'\\') base = q + 1;
-            dm_utf8(base, name, sizeof(name));
-        }
-        CloseHandle(h);
-        if (!name[0]) continue;
-        char *dst = (char *)(names + (uint64_t)out_n * (uint64_t)stride);
-        strncpy(dst, name, (size_t)stride - 1);
-        dst[stride - 1] = 0;
-        if (stride > 64) {
-            char full[512];
-            full[0] = 0;
-            if (path[0]) dm_utf8(path, full, sizeof(full));
-            strncpy(dst + 64, full, (size_t)stride - 65);
-            dst[stride - 1] = 0;
-        }
-        rows[out_n * 3 + 0] = (uint64_t)pid;
-        rows[out_n * 3 + 1] = mem;
-        rows[out_n * 3 + 2] = cpu;
-        out_n++;
+        if (next == 0) break;
+        p += next;
     }
     return out_n;
 }
@@ -462,8 +551,12 @@ static int dm_aida_get(char ids[][24], float *vals, int count, const char *id, f
 
 // AIDA64 publishes "<tag><id>ID</id><label>..</label><value>NUM</value></tag>" records.
 static void dm_read_aida_smem(DmHwPart *p) {
+    static ULONGLONG retry_ms = 0;
+    ULONGLONG now = GetTickCount64();
+    if (retry_ms != 0 && now < retry_ms) return;
     HANDLE m = OpenFileMappingW(FILE_MAP_READ, FALSE, L"AIDA64_SensorValues");
-    if (!m) return;
+    if (!m) { retry_ms = now + 5000ull; return; }
+    retry_ms = 0;
     const char *view = (const char *)MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
     if (!view) { CloseHandle(m); return; }
     char buf[32768];
@@ -836,7 +929,10 @@ static DWORD WINAPI dm_sens_thread(LPVOID param) {
     IWbemServices *svc = NULL;
     DmHwPart lhm;
     dm_hw_init(&lhm);
-    int iter = 0;
+    // Without LibreHardwareMonitor/OpenHardwareMonitor the WMI namespace is
+    // missing: back off (30 s, then 60 s) instead of connecting every 3 s.
+    ULONGLONG wmi_next = 0;
+    int wmi_fails = 0;
     for (;;) {
         DmHwPart aida, mahm, msr;
         dm_hw_init(&aida);
@@ -845,13 +941,25 @@ static DWORD WINAPI dm_sens_thread(LPVOID param) {
         dm_read_aida_smem(&aida);
         dm_read_mahm(&mahm);
         dm_read_aida_drv(&msr);
-        if ((iter % 3) == 0) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= wmi_next) {
             if (!svc) svc = dm_wmi_connect();
             if (svc) {
                 DmHwPart cur;
                 dm_hw_init(&cur);
-                if (dm_wmi_read(svc, &cur)) lhm = cur;
-                else { svc->lpVtbl->Release(svc); svc = NULL; }
+                if (dm_wmi_read(svc, &cur)) {
+                    lhm = cur;
+                    wmi_fails = 0;
+                    wmi_next = now + 3000ull;
+                } else {
+                    svc->lpVtbl->Release(svc);
+                    svc = NULL;
+                    wmi_fails++;
+                    wmi_next = now + 30000ull;
+                }
+            } else {
+                wmi_fails++;
+                wmi_next = now + (wmi_fails <= 1 ? 30000ull : 60000ull);
             }
         }
         DmHwPart merged;
@@ -859,7 +967,6 @@ static DWORD WINAPI dm_sens_thread(LPVOID param) {
         AcquireSRWLockExclusive(&g_dm_sens_lock);
         g_dm_sens_pub = merged;
         ReleaseSRWLockExclusive(&g_dm_sens_lock);
-        iter++;
         Sleep(1000);
     }
     return 0;
@@ -970,6 +1077,11 @@ int dm_win_gpu_procs(uint64_t *pids, uint64_t pids_len, uint64_t *bytes, uint64_
     uint64_t cap = pids_len < bytes_len ? pids_len : bytes_len;
     dm_nvml_load();
     if (!g_nvml.ok || !g_nvml.procs) return 0;
+    // WDDM reports no numbers for the per-process counters: retry every 10 s.
+    static ULONGLONG g_gproc_ms = 0;
+    static int g_gproc_empty = 0;
+    ULONGLONG gnow = GetTickCount64();
+    if (g_gproc_empty && gnow - g_gproc_ms < 10000ull) return 0;
     unsigned int count = 0;
     if (g_nvml.count(&count) != 0) return 0;
     static DM_NVML_PROC buf[512];
@@ -991,17 +1103,43 @@ int dm_win_gpu_procs(uint64_t *pids, uint64_t pids_len, uint64_t *bytes, uint64_
             else if ((uint64_t)out_n < cap) { pids[out_n] = pid; bytes[out_n] = b; out_n++; }
         }
     }
+    g_gproc_ms = gnow;
+    g_gproc_empty = out_n == 0;
     return out_n;
 }
 
 // Cumulative bytes read/written across physical drives, via IOCTL_DISK_PERFORMANCE.
-int dm_win_diskio(uint64_t *out, uint64_t cap) {
-    if (!out || cap < 2) return 0;
-    uint64_t rd = 0, wr = 0;
-    int any = 0;
+// The drive numbers that exist are scanned once and refreshed every 15 s.
+static int g_diskio_idx[32];
+static int g_diskio_n = -1;
+static ULONGLONG g_diskio_scan_ms = 0;
+
+static void dm_diskio_scan(void) {
+    g_diskio_n = 0;
     for (int i = 0; i < 32; i++) {
         wchar_t path[48];
         swprintf(path, 48, L"\\\\.\\PhysicalDrive%d", i);
+        HANDLE h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        DISK_PERFORMANCE dp;
+        DWORD got = 0;
+        if (DeviceIoControl(h, IOCTL_DISK_PERFORMANCE, NULL, 0, &dp, sizeof(dp), &got, NULL)) {
+            if (g_diskio_n < 32) g_diskio_idx[g_diskio_n++] = i;
+        }
+        CloseHandle(h);
+    }
+    g_diskio_scan_ms = GetTickCount64();
+}
+
+int dm_win_diskio(uint64_t *out, uint64_t cap) {
+    if (!out || cap < 2) return 0;
+    ULONGLONG now = GetTickCount64();
+    if (g_diskio_n < 0 || now - g_diskio_scan_ms > 15000ull) dm_diskio_scan();
+    uint64_t rd = 0, wr = 0;
+    int any = 0;
+    for (int k = 0; k < g_diskio_n; k++) {
+        wchar_t path[48];
+        swprintf(path, 48, L"\\\\.\\PhysicalDrive%d", g_diskio_idx[k]);
         HANDLE h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
         if (h == INVALID_HANDLE_VALUE) continue;
         DISK_PERFORMANCE dp;
@@ -1019,9 +1157,12 @@ int dm_win_diskio(uint64_t *out, uint64_t cap) {
 }
 
 uint64_t dm_win_clock_mhz(void) {
+    static DWORD cached = 0;
+    if (cached != 0) return (uint64_t)cached;
     DWORD mhz = 0;
     DWORD sz = sizeof(mhz);
     if (RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"~MHz", RRF_RT_REG_DWORD, NULL, &mhz, &sz) == ERROR_SUCCESS) {
+        cached = mhz;
         return (uint64_t)mhz;
     }
     return 0;
@@ -1515,7 +1656,7 @@ static HANDLE g_llm_child = NULL;
 static const wchar_t *DM_LLM_SCRIPT = L"G:\\Dev\\llama-b12870\\start-inkling.ps1";
 
 // On when somebody accepts connections on the loopback port (120 ms budget).
-int32_t dm_win_llm_running(void) {
+static int dm_llm_probe(void) {
     WSADATA wd;
     if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) return 0;
     int on = 0;
@@ -1553,8 +1694,33 @@ int32_t dm_win_llm_running(void) {
     return on;
 }
 
+// The probe can block for up to 120 ms and WSAStartup/WSACleanup is not free,
+// so it lives on its own thread and the UI reads the cached answer.
+static volatile LONG g_llm_on = 0;
+static HANDLE g_llm_probe_thread = NULL;
+
+static DWORD WINAPI dm_llm_probe_loop(LPVOID param) {
+    (void)param;
+    for (;;) {
+        int on = dm_llm_probe();
+        InterlockedExchange(&g_llm_on, on ? 1 : 0);
+        Sleep(1000);
+    }
+    return 0;
+}
+
+int32_t dm_win_llm_running(void) {
+    if (!g_llm_probe_thread) {
+        HANDLE t = CreateThread(NULL, 0, dm_llm_probe_loop, NULL, 0, NULL);
+        if (!t) return dm_llm_probe();
+        CloseHandle(t);
+        g_llm_probe_thread = t;
+    }
+    return g_llm_on ? 1 : 0;
+}
+
 void dm_win_llm_start(void) {
-    if (dm_win_llm_running()) return;
+    if (dm_llm_probe()) return;
     if (g_llm_child) {
         DWORD code = 0;
         if (GetExitCodeProcess(g_llm_child, &code) && code != STILL_ACTIVE) {
@@ -1614,6 +1780,7 @@ void dm_win_llm_stop(void) {
         CloseHandle(g_llm_child);
         g_llm_child = NULL;
     }
+    InterlockedExchange(&g_llm_on, 0);
 }
 
 /* ---------- One widget per user: lock file + show request ------------------ */
@@ -1681,6 +1848,11 @@ static BOOL CALLBACK dm_enum_main(HWND h, LPARAM lp) {
 
 static HWND dm_main_window(void) {
     g_main_pid = GetCurrentProcessId();
+    if (g_main_hwnd && IsWindow(g_main_hwnd)) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(g_main_hwnd, &pid);
+        if (pid == g_main_pid) return g_main_hwnd;
+    }
     g_main_hwnd = NULL;
     EnumWindows(dm_enum_main, 0);
     return g_main_hwnd;
@@ -1720,7 +1892,12 @@ static int g_prev_cursor = 0;
 
 static UINT dm_dpi_of(HWND h) {
     typedef UINT (WINAPI *DmGetDpi)(HWND);
-    DmGetDpi f = (DmGetDpi)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+    static DmGetDpi f = NULL;
+    static int tried = 0;
+    if (!tried) {
+        tried = 1;
+        f = (DmGetDpi)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+    }
     if (!f) return 96u;
     UINT d = f(h);
     return d >= 48u ? d : 96u;
@@ -1882,3 +2059,5 @@ int32_t dm_win_logical_rect(uint64_t *out) {
     out[3] = hh;
     return 4;
 }
+
+

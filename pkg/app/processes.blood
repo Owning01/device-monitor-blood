@@ -102,79 +102,83 @@ priv fn before(a: PRow, b: PRow, sort: u8) -> bool {
     }
 }
 
+/// Sort order for the row list: descending priority; `before` breaks ties.
+priv fn cmp_rows(a: PRow, b: PRow, sort: u8) -> std.Ordering {
+    if before(a, b, sort) { return .Less }
+    if before(b, a, sort) { return .Greater }
+    .Equal
+}
+
 /// Rows for the dialog: grouped by name when asked, filtered by the search
-/// box, ordered by the chosen column (reversed when ascending).
-pub fn table(s: devmon.app.State) -> Vec<PRow> {
+/// box, ordered by the chosen column (reversed when ascending). Reads the
+/// snapshot through views: nothing but the row strings is copied.
+pub fn build_rows(s: devmon.app.State) -> Vec<PRow> {
     let out: Vec<PRow> = []
     let idx = s.processes_ix
     if idx < 0 { return out }
     let ix = idx.to_u64()
     if ix >= s.devices.len() { return out }
-    let snap = s.devices[ix].snapshot
-    let procs: Vec<devmon.model.Process> = match snap {
-        .Some(sn) => sn.processes.clone()
+    let procs: [devmon.model.Process] = match s.devices[ix].snapshot {
+        .Some(sn) => sn.processes.view_of()
         .None => return out
     }
     let q = std.text.ascii_lower_str(std.text.trim(s.proc_search))
     let has_q = q.len() > 0
     if s.proc_grouped {
+        let at: Map<str, u64> = Map.new()
         for p in procs {
             let nm = p.name.clone()
-            let lname = std.text.ascii_lower_str(nm)
-            let pass = if has_q { std.text.contains(lname, q) } else { true }
+            let pass = if has_q { std.text.contains(std.text.ascii_lower_str(nm), q) } else { true }
             if pass {
-                let j: u64 = 0
-                let hit: i64 = -1
-                while j < out.len() {
-                    if out[j].name == nm { hit = j.to_i64() }
-                    j += 1u64
-                }
-                if hit >= 0 {
-                    let k = hit.to_u64()
-                    out[k].count += 1
-                    out[k].pids.push(p.pid)
-                    match out[k].exe.clone() {
-                        .None => out[k].exe = p.exe.clone()
-                        .Some(_) => ()
+                match at.get_cloned_str(nm) {
+                    .Some(k) => {
+                        out[k].count += 1
+                        out[k].pids.push(p.pid)
+                        match out[k].exe.clone() {
+                            .None => out[k].exe = p.exe.clone()
+                            .Some(_) => ()
+                        }
+                        out[k].cpu += p.cpu
+                        out[k].cpu_peak += p.cpu_peak
+                        out[k].mem = add_sat(out[k].mem, p.mem)
+                        out[k].mem_peak = add_sat(out[k].mem_peak, p.mem_peak)
+                        match (out[k].gpu_mem, p.gpu_mem) {
+                            (.Some(a), .Some(b)) => out[k].gpu_mem = .Some(add_sat(a, b))
+                            (.Some(a), .None) => out[k].gpu_mem = .Some(a)
+                            (.None, o) => out[k].gpu_mem = o
+                        }
                     }
-                    out[k].cpu += p.cpu
-                    out[k].cpu_peak += p.cpu_peak
-                    out[k].mem = add_sat(out[k].mem, p.mem)
-                    out[k].mem_peak = add_sat(out[k].mem_peak, p.mem_peak)
-                    match (out[k].gpu_mem, p.gpu_mem) {
-                        (.Some(a), .Some(b)) => out[k].gpu_mem = .Some(add_sat(a, b))
-                        (.Some(a), .None) => out[k].gpu_mem = .Some(a)
-                        (.None, o) => out[k].gpu_mem = o
+                    .None => {
+                        let k = out.len()
+                        let pids: Vec<u32> = []
+                        pids.push(p.pid)
+                        out.push(PRow {
+                            pids: pids
+                            exe: p.exe.clone()
+                            name: nm.clone()
+                            count: 1
+                            cpu: p.cpu
+                            cpu_peak: p.cpu_peak
+                            mem: p.mem
+                            mem_peak: p.mem_peak
+                            gpu_mem: p.gpu_mem
+                        })
+                        at.insert(nm, k)
                     }
-                } else {
-                    let pids: Vec<u32> = []
-                    pids.push(p.pid)
-                    out.push(PRow {
-                        pids: pids
-                        exe: p.exe.clone()
-                        name: nm.clone()
-                        count: 1
-                        cpu: p.cpu
-                        cpu_peak: p.cpu_peak
-                        mem: p.mem
-                        mem_peak: p.mem_peak
-                        gpu_mem: p.gpu_mem
-                    })
                 }
             }
         }
     } else {
         for p in procs {
             let nm = p.name.clone()
-            let lname = std.text.ascii_lower_str(nm)
-            let pass = if has_q { std.text.contains(lname, q) } else { true }
+            let pass = if has_q { std.text.contains(std.text.ascii_lower_str(nm), q) } else { true }
             if pass {
                 let pids: Vec<u32> = []
                 pids.push(p.pid)
                 out.push(PRow {
                     pids: pids
                     exe: p.exe.clone()
-                    name: nm.clone()
+                    name: nm
                     count: 1
                     cpu: p.cpu
                     cpu_peak: p.cpu_peak
@@ -185,71 +189,72 @@ pub fn table(s: devmon.app.State) -> Vec<PRow> {
             }
         }
     }
-    let n = out.len()
-    let used: Vec<bool> = []
-    let i: u64 = 0
-    while i < n { used.push(false); i += 1u64 }
-    let sorted: Vec<PRow> = []
-    let pass_n: u64 = 0
-    while pass_n < n {
-        let best: i64 = -1
-        let j: u64 = 0
-        while j < n {
-            if !used[j] {
-                if best < 0 {
-                    best = j.to_i64()
-                } else if before(out[j], out[best.to_u64()], s.proc_sort) {
-                    best = j.to_i64()
-                }
-            }
-            j += 1u64
-        }
-        let b = best.to_u64()
-        used[b] = true
-        sorted.push(dup(out[b]))
-        pass_n += 1u64
-    }
+    let sort = s.proc_sort
+    out.sort_by { a, b => cmp_rows(a, b, sort) }
     if s.proc_asc {
         let rev: Vec<PRow> = []
-        let k = n
-        while k > 0 {
-            k -= 1u64
-            rev.push(dup(sorted[k]))
+        while out.len() > 0 {
+            match out.try_remove(out.len() - 1) {
+                .Some(row) => rev.push(row)
+                .None => ()
+            }
         }
         return rev
     }
-    sorted
+    out
 }
 
-/// Number of rows before the search box filters them out.
-pub fn unfiltered_len(s: devmon.app.State) -> u64 {
+/// Number of rows the device has before the search box filters them out.
+pub fn count_unfiltered(s: devmon.app.State) -> u64 {
     let idx = s.processes_ix
     if idx < 0 { return 0u64 }
     let ix = idx.to_u64()
     if ix >= s.devices.len() { return 0u64 }
-    let snap = s.devices[ix].snapshot
-    let procs: Vec<devmon.model.Process> = match snap {
-        .Some(sn) => sn.processes.clone()
+    let procs: [devmon.model.Process] = match s.devices[ix].snapshot {
+        .Some(sn) => sn.processes.view_of()
         .None => return 0u64
     }
     if !s.proc_grouped { return procs.len() }
-    let names: Vec<str> = []
+    let names: Set<str> = Set.new()
     for p in procs {
-        let j: u64 = 0
-        let seen = false
-        while j < names.len() {
-            if names[j] == p.name { seen = true }
-            j += 1u64
-        }
-        if !seen { names.push(p.name.clone()) }
+        let _ = names.insert(p.name.clone())
     }
     names.len()
 }
 
+/// Refreshes the cached dialog rows when the snapshot, the search text or the
+/// ordering controls changed. Runs from update, so draw never rebuilds them.
+pub fn refresh_rows(mut s: devmon.app.State) {
+    if s.processes_ix < 0 {
+        if s.proc_rows_key != 0u64 {
+            s.proc_rows_key = 0u64
+            s.proc_rows.clear()
+            s.proc_total_all = 0u64
+        }
+        return
+    }
+    let key = rows_key(s)
+    if key == s.proc_rows_key { return }
+    s.proc_rows_key = key
+    s.proc_rows = build_rows(s)
+    s.proc_total_all = count_unfiltered(s)
+}
+
+priv fn rows_key(s: devmon.app.State) -> u64 {
+    let at: u64 = match s.devices[s.processes_ix.to_u64()].snapshot {
+        .Some(sn) => sn.collected_at
+        .None => 0u64
+    }
+    let g = if s.proc_grouped { "1" } else { "0" }
+    let a = if s.proc_asc { "1" } else { "0" }
+    let text = "${s.processes_ix}:${s.proc_sort}:${g}:${a}:${at}:${s.proc_search}"
+    let h = std.hash.xxh64(std.bytes.of_str(text).view_of(), 0u64)
+    if h == 0u64 { 1u64 } else { h }
+}
+
 pub fn pick(s: devmon.app.State, ix: u64) -> PRow {
-    let t = table(s)
-    if ix < t.len() {
-        return dup(t[ix])
+    if ix < s.proc_rows.len() {
+        return dup(s.proc_rows[ix])
     }
     PRow {}
 }
@@ -259,7 +264,7 @@ pub fn scroll_h(win_h: f32) -> f32 {
 }
 
 pub fn max_scroll(s: devmon.app.State) -> f32 {
-    let n = table(s).len().to_f32()
+    let n = s.proc_rows.len().to_f32()
     let content = 4.0 + n * 30.4
     let vh = scroll_h(s.win_h)
     if content > vh { content - vh } else { 0.0 }
@@ -348,7 +353,7 @@ priv fn body(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State, mx: f32, my: f
         }
         .None => 1.0
     }
-    let rows = table(s)
+    let rows = s.proc_rows
     let total = rows.len()
     let has_gpu_list = false
     for r in rows {
@@ -428,7 +433,7 @@ priv fn body(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State, mx: f32, my: f
     let count_txt = if qtrim.is_empty() {
         devmon.text.processes_count(lang, total)
     } else {
-        devmon.text.processes_matching(lang, total, unfiltered_len(s))
+        devmon.text.processes_matching(lang, total, s.proc_total_all)
     }
     devmon.app.uix.text_right_center(mut v, "pr-count", right_x, 118.8, 160.0, count_txt, 10.5, ui.FACE_REGULAR, devmon.app.theme.muted())
 
@@ -475,11 +480,13 @@ priv fn body(mut v: ui.View<devmon.app.Msg>, s: devmon.app.State, mx: f32, my: f
                 let n = rows.len()
                 let scale = 1.0 / threads
                 for i in 0..n {
-                    let r = dup(rows[i])
+                    let r = rows[i]
                     let ry = 4.0 + i.to_f32() * 30.4 - sc
                     // negative offsets would be clamped to 0 by the layout, so rows
                     // scrolled above the viewport top are skipped until they fit.
                     if ry < 0.0 { continue }
+                    // Rows below the clipped viewport are never seen: stop there.
+                    if ry >= scroll_hv { break }
                     let ax = rows_abs_x
                     let ay = rows_abs_y + ry
                     // The Windows host only forwards the left button, so a plain click

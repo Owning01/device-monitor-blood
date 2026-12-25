@@ -69,7 +69,7 @@ pub struct ChartHover {
 
 /// Picks the sample the tooltip shows, with the same rule as the original
 /// widget (the first visible sample at or before the hover time).
-pub fn chart_pick(w: f32, h: f32, history: Vec<devmon.state.Sample>, span_secs: f64, now_ms: u64, hx: f32, hy: f32) -> Option<ChartHover> {
+pub fn chart_pick(w: f32, h: f32, history: [devmon.state.Sample], span_secs: f64, now_ms: u64, hx: f32, hy: f32) -> Option<ChartHover> {
     let pad_l: f32 = 30.0
     let pad_r: f32 = 4.0
     let cw = if w - pad_l - pad_r > 10.0 { w - pad_l - pad_r } else { 10.0 }
@@ -78,30 +78,29 @@ pub fn chart_pick(w: f32, h: f32, history: Vec<devmon.state.Sample>, span_secs: 
     }
     let span_ms = (span_secs * 1000.0).to_u64()
     let t0 = if now_ms > span_ms { now_ms - span_ms } else { 0 }
-    let vis: Vec<devmon.state.Sample> = []
-    for smp in history {
-        if smp.at >= t0 && smp.at <= now_ms {
-            vis.push(smp)
-        }
-    }
-    if vis.len() == 0 {
-        return .None
-    }
     let frac = std.num.clamp((hx - pad_l) / cw, 0.0, 1.0)
     let target = t0.to_f64() + span_secs * 1000.0 * frac.to_f64()
-    let best_i: u64 = 0
-    let best_key: f64 = 0.0
-    let first = true
-    for i in 0..vis.len() {
-        let at = vis[i].at.to_f64()
-        let key = if at > target { at - target } else { 0.0 }
-        if first || key < best_key {
-            best_key = key
-            best_i = i
-            first = false
+    // The pick is the first visible sample at or before the hover time, or the
+    // first visible sample when every sample is still ahead of it. The history
+    // is in arrival order, so one pass finds it without copying the window.
+    let have = false
+    let first = devmon.state.Sample {}
+    for smp in history {
+        if smp.at >= t0 && smp.at <= now_ms {
+            if !have {
+                have = true
+                first = smp
+            }
+            if smp.at.to_f64() <= target {
+                let px = pad_l + ((smp.at - t0).to_f64() / (span_secs * 1000.0) * cw.to_f64()).to_f32()
+                return .Some(ChartHover { valid: true, px, cpu: smp.cpu, gpu: smp.gpu, mem: smp.mem, at: smp.at })
+            }
         }
     }
-    let b = vis[best_i]
+    if !have {
+        return .None
+    }
+    let b = first
     let px = pad_l + ((b.at - t0).to_f64() / (span_secs * 1000.0) * cw.to_f64()).to_f32()
     .Some(ChartHover { valid: true, px, cpu: b.cpu, gpu: b.gpu, mem: b.mem, at: b.at })
 }
@@ -111,7 +110,7 @@ pub fn chart(
     mut c: ui.canvas.Ctx,
     w: f32,
     h: f32,
-    history: Vec<devmon.state.Sample>,
+    history: [devmon.state.Sample],
     span_secs: f64,
     now_ms: u64,
     poll_secs: u64,
@@ -138,17 +137,21 @@ pub fn chart(
     c.line(ui.canvas.Pt.new(pad_l, pad_t + ch * 0.5), ui.canvas.Pt.new(x_right, pad_t + ch * 0.5), g0)
     c.line(ui.canvas.Pt.new(pad_l, pad_t), ui.canvas.Pt.new(x_right, pad_t), g0)
 
-    let vis: Vec<devmon.state.Sample> = []
+    // One pass for the window bounds; the series then walk the view itself
+    // instead of copying the visible samples on every frame.
+    let nvis = 0u64
+    let last_at = 0u64
     let has_gpu = false
     for smp in history {
         if smp.at >= t0 && smp.at <= now_ms {
-            vis.push(smp)
+            nvis += 1u64
+            last_at = smp.at
             if smp.gpu is .Some(_) {
                 has_gpu = true
             }
         }
     }
-    if vis.len() == 0 {
+    if nvis == 0u64 {
         return
     }
     let gap_s = poll_secs * 3
@@ -156,8 +159,6 @@ pub fn chart(
     // Aim for <= 72 points per series: one Ctx holds 256 strokes and the grid
     // already uses three of them.
     let step_ms = span_ms / 72
-    let last_index = vis.len() - 1
-    let last_at = vis[last_index].at
     let series: u64 = 0
     while series < 3 {
         let enabled = if series == 1 { has_gpu } else { true }
@@ -171,8 +172,8 @@ pub fn chart(
             let last_drawn = 0u64
             let prev_at = 0u64
             let have_prev = false
-            for i in 0..vis.len() {
-                let smp = vis[i]
+            for smp in history {
+                if !(smp.at >= t0 && smp.at <= now_ms) { continue }
                 let val: Option<f32> = if series == 0 { smp.cpu } else if series == 1 { smp.gpu } else { smp.mem }
                 match val {
                     .Some(v) => {

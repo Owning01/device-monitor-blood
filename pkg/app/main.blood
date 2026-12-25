@@ -129,6 +129,10 @@ pub struct State {
     pub proc_menu_pids: Vec<u32> = []
     pub proc_menu_x: f32 = 0.0
     pub proc_menu_y: f32 = 0.0
+    /// Rows of the Processes dialog, rebuilt by update only when its inputs change.
+    pub proc_rows: Vec<devmon.app.processes.PRow> = []
+    pub proc_rows_key: u64 = 0x0
+    pub proc_total_all: u64 = 0x0
     pub form: devmon.app.form.FormData = devmon.app.form.FormData {}
     pub form_scroll: f32 = 0.0
     /// One non-blocking poller per enabled HTTP source.
@@ -179,6 +183,7 @@ pub fn selected_index(s: State) -> u64 {
 /// synchronously; remote devices are filled in by the HTTP client.
 priv fn sample_all(mut s: State) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, devmon.win.WinMetrics } {
     s.now_ms = clock_ms(s)
+    s.collector.procs_force = s.processes_ix >= 0
     for i in 0..s.devices.len() {
         let enabled = s.devices[i].source.enabled
         let local = s.devices[i].source.is_local()
@@ -351,6 +356,11 @@ pub fn card_pos(s: State, ix: u64) -> (f32, f32, f32) {
 // ---- drawing --------------------------------------------------------------
 
 priv fn draw(_w: Win, s: State, mut v: ui.View<Msg>) needs { std.sys.Env } {
+    // Parked in the notification area: nothing visible to rebuild.
+    if s.hidden {
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }, |mut _v| ())
+        return
+    }
     v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }, { mut v =>
         let page = v.style(ui.Style.plain().with_bg(devmon.app.theme.page()).with_radius(14.0).with_border(1.0, devmon.app.theme.border()))
         v.rect("page", ui.Box.fill().with_style(page))
@@ -513,7 +523,7 @@ priv fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
     })
     sh.on_close(Msg.WinClose)
     sh.every("poll", std.time.millis(poll_ms), Msg.Tick)
-    sh.every("tray", std.time.millis(100), Msg.TrayPoll)
+    sh.every("tray", std.time.millis(500), Msg.TrayPoll)
     // While a remote request is in flight, wake up often to move it along.
     if devmon.netpoll.busy(s.net) {
         sh.every("net", std.time.millis(30), Msg.NetPump)
@@ -786,7 +796,7 @@ priv fn poll_tray(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.
         devmon.win.enable_resize()
     }
     let now = clock_ms(s)
-    if s.llm_checked_ms == 0u64 || now >= s.llm_checked_ms + 1000u64 {
+    if s.llm_checked_ms == 0u64 || now >= s.llm_checked_ms + 5000u64 {
         s.llm_checked_ms = now
         s.llm_on = devmon.win.llm_running()
     }
@@ -822,7 +832,8 @@ priv fn poll_tray(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.
         s.llm_checked_ms = 0u64
     }
     let flag = std.path.join(devmon.config.config_dir(), "show.flag")
-    if devmon.win.show_flag_take(flag) {
+    let flag_on = devmon.win.show_flag_take(flag)
+    if flag_on {
         s.hidden = false
         s.pending_focus = true
     }
@@ -870,9 +881,8 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.
         .Tick => {
             sample_all(mut s)
             fit_compact(mut s)
-            net_sync(mut s)
+            // net_sync/ssh_sync run wherever the sources or the poll period change.
             net_begin_due(mut s)
-            ssh_sync(mut s)
             ssh_begin_due(mut s)
         }
         .Refresh => {
@@ -1390,6 +1400,8 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.
             cmds.quit()
         }
     }
+    // Keeps the Processes dialog rows in step with the snapshot and its controls.
+    devmon.app.processes.refresh_rows(mut s)
 }
 pub fn main() -> u8 {
     provide { ui.WindowHost, std.sys.Host, devmon.win.WinMetrics } {

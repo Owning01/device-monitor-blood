@@ -287,6 +287,11 @@ pub struct Collector {
     cpu_name: str = ""
     threads: u32 = 0
     form: devmon.model.FormFactor = .Desktop
+    /// Process table pacing: set by the app when the Processes dialog is open.
+    procs_force: bool = true
+    proc_ticks: u64 = 0
+    proc_last_ms: u64 = 0
+    last_procs: Vec<devmon.model.Process> = []
 }
 
 pub fn Collector.new() -> Collector {
@@ -578,7 +583,7 @@ priv fn Collector.sample_windows(mut c: Collector, now_ms: u64) -> devmon.model.
             .None => ()
         }
     }
-    let processes = c.scan_win_processes(dt_ms)
+    let processes = c.scan_win_processes(now_ms)
     let disks = devmon.win.disks()
     let power = devmon.power.estimate(usage, cpu_power_now, c.threads, c.form, gpu_power, disks.len())
 
@@ -619,7 +624,16 @@ priv fn Collector.sample_windows(mut c: Collector, now_ms: u64) -> devmon.model.
     snapshot
 }
 
-priv fn Collector.scan_win_processes(mut c: Collector, dt_ms: u64) -> Vec<devmon.model.Process> needs { devmon.win.WinMetrics } {
+priv fn Collector.scan_win_processes(mut c: Collector, now_ms: u64) -> Vec<devmon.model.Process> needs { devmon.win.WinMetrics } {
+    // The process table costs more than the other counters together and only
+    // the Processes dialog shows it: refresh it every other tick, and every
+    // tick while the dialog is open, reusing the previous rows in between.
+    let due = c.procs_force || c.proc_ticks == 0u64 || c.proc_ticks >= 2u64
+    if !due && c.last_procs.len() > 0u64 {
+        c.proc_ticks += 1u64
+        return c.last_procs.clone()
+    }
+    let dt_ms = if c.proc_last_ms > 0u64 && now_ms > c.proc_last_ms { now_ms - c.proc_last_ms } else { 0u64 }
     let out: Vec<devmon.model.Process> = []
     let procs = devmon.win.processes()
     let gpu_mem = devmon.win.gpu_procs()
@@ -660,5 +674,20 @@ priv fn Collector.scan_win_processes(mut c: Collector, dt_ms: u64) -> Vec<devmon
     if out.len() > 400 {
         out.truncate(400)
     }
+    // PIDs come and go: once the peak map has grown well past the live count,
+    // keep only the rows that are still present.
+    if c.peaks.len() > 4096u64 {
+        let live: Map<u32, Peak> = Map.new()
+        for p in out {
+            match c.peaks.lookup(p.pid) {
+                .Some(pk) => live.insert(p.pid, pk)
+                .None => ()
+            }
+        }
+        c.peaks = live.clone()
+    }
+    c.proc_last_ms = now_ms
+    c.proc_ticks = 1u64
+    c.last_procs = out.clone()
     out
 }
